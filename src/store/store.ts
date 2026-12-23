@@ -1,485 +1,823 @@
 /**
- * The tuple store: the in-memory index, the driver that persists it, and the
- * commit bus that live queries and watchers subscribe to. Every write is
- * compiled into mutations, enforced against a schema, versioned, applied to
- * the index, published to the bus, and then written to the driver. A driver
- * failure rolls the index back to its exact prior state and republishes.
+ * Storage-neutral Store & Tx implementing the Go xdb v0.2 contract, plus a
+ * synchronous in-memory RecordCache and Footprint-driven live query engine.
  */
-import { alreadyExists, unsupported } from '../core/errors.js'
-import { decodeRecord } from '../core/record.js'
+
+import { crossNamespaceTx, invalidArgument, notFound, unsupported } from '../core/errors.js'
+import type { WatchEvent } from '../core/event.js'
+import { diffSchemas, type Plan } from '../core/migrate.js'
+import { fromWireRecord, newRecord, type WireRecord, type XDBRecord } from '../core/record.js'
+import type { SchemaDef } from '../core/schema.js'
+import { newURI, parseURI, type URI } from '../core/uri.js'
+import { valueEquals, type XDBValue } from '../core/value.js'
 import type {
-  ChangeKey,
-  Def,
+  ApplyOptions,
   Driver,
+  GetOptions,
+  Link,
+  LinkListOptions,
+  ListOptions,
   LiveQuery,
-  Mutation,
   Page,
-  PatternQuery,
-  Query,
-  RecordObject,
-  Tuple,
   Unsubscribe,
-  WatchEvent,
+  WalkNode,
+  WalkOptions,
+  WatchOptions,
+  WriteOptions,
 } from '../core/types.js'
-import { schemaPath } from '../core/uri.js'
-import { isSystemAttr } from '../core/value.js'
-import { changeKey, Footprint } from '../query/footprint.js'
-import { runQuery } from '../query/engine.js'
-import { ChangeBus, type LiveEntry } from './bus.js'
-import { enforce } from './enforce.js'
-import { groupByPath, normalizeMutation } from './mutation.js'
-import { TupleIndex } from './tuple-index.js'
-import { stampVersion } from './version.js'
+import { RecordCache, schemaCacheKey } from './cache.js'
+import { Footprint, type ChangeDescriptor } from './footprint.js'
 
-/** Options for {@link TupleStore.open}. */
 export interface StoreOptions {
-  /** The driver that persists the store. */
   driver: Driver
-  /** Definitions to register in the index and in the driver at open. */
-  defs?: Def[]
+  schemas?: SchemaDef[]
 }
 
-/** The outcome of staging a batch of mutations against the index. */
-interface Staged {
-  changes: Set<ChangeKey>
-  events: WatchEvent[]
-  /** Restores the index to its state before this batch. Call in one shot; it undoes every mutation in reverse order. */
-  undo: () => void
-  /** The mutations to send to the driver, one per underlying driver op. A single input mutation can compile to more than one op, for example a partial delete plus its version stamp. */
-  driverOps: Mutation[]
-  /** Definitions that dynamic mode evolved during this batch. The driver must store them. */
-  evolvedDefs: Def[]
+export interface Session {
+  get(uri: string, opts?: GetOptions): Promise<XDBRecord>
+  getMany(uris: string[], opts?: GetOptions): Promise<Map<string, XDBRecord>>
+  getField(uri: string): Promise<XDBValue>
+  list(uri: string, opts?: ListOptions): Promise<Page<XDBRecord>>
+  put(rec: XDBRecord | { uri: string; attrs: Record<string, unknown> }, opts?: WriteOptions): Promise<XDBRecord>
+  putMany(recs: Array<XDBRecord | { uri: string; attrs: Record<string, unknown> }>): Promise<XDBRecord[]>
+  patch(rec: XDBRecord | { uri: string; attrs: Record<string, unknown> }, opts?: WriteOptions): Promise<XDBRecord>
+  delete(uri: string, opts?: WriteOptions): Promise<void>
+  deleteMany(uris: string[]): Promise<void>
+  deleteField(uri: string, opts?: WriteOptions): Promise<void>
+  link(src: string, edge: string, dst: string, props?: Record<string, XDBValue>): Promise<void>
+  unlink(src: string, edge: string, dst: string): Promise<void>
+  neighbors(src: string, edge: string, opts?: LinkListOptions): Promise<Page<Link>>
+  backlinks(dst: string, edge: string, opts?: LinkListOptions): Promise<Page<Link>>
+  walk(src: string, edge: string, opts?: WalkOptions): Promise<WalkNode[]>
 }
 
-/** The mutable state a `tx` buffers instead of committing immediately. */
-interface TxBuffer {
-  changes: Set<ChangeKey>
-  events: WatchEvent[]
-  driverOps: Mutation[]
-  evolvedDefs: Def[]
-  undos: Array<() => void>
+type ChangeListener = (changes: readonly ChangeDescriptor[]) => void
+
+function toRecord(input: XDBRecord | { uri: string; attrs: Record<string, unknown> }): XDBRecord {
+  if ('version' in input && 'updated' in input && typeof input.uri !== 'string') {
+    return input
+  }
+  const obj = input as { uri: string; attrs: Record<string, unknown> }
+  return newRecord(obj.uri, obj.attrs)
 }
 
-/**
- * The tuple store. Holds the working set of tuples in memory, in a
- * {@link TupleIndex}, and mirrors every write to a {@link Driver}. Queries and
- * live queries read the index only, never the driver.
- */
-export class TupleStore {
-  /** The in-memory working set. Queries read from here, never from the driver. */
-  readonly index: TupleIndex
-  /** The driver that persists this store's writes. */
+function diffRecordFields(prev: XDBRecord | undefined, next: XDBRecord): Set<string> {
+  const changed = new Set<string>()
+  const keys = new Set([...Object.keys(prev?.attrs ?? {}), ...Object.keys(next.attrs)])
+  for (const k of keys) {
+    if (!valueEquals(prev?.attrs[k], next.attrs[k])) changed.add(k)
+  }
+  return changed
+}
+
+export class Store implements Session {
   readonly driver: Driver
-  /** The commit bus: one publish per `apply` or `tx`. */
-  readonly bus: ChangeBus
-
-  private readonly defs = new Map<string, Def>()
-  private readonly hydrated = new Set<string>()
-  private txBuffer: TxBuffer | null = null
-  /**
-   * Serializes driver writes. The index is written synchronously, in call
-   * order, but a driver write is asynchronous, so two overlapping `apply`
-   * calls would otherwise interleave their ops and reach the driver out of
-   * order. A patch that overtakes its own create makes the driver reject a
-   * write that the index already accepted.
-   */
-  private writeQueue: Promise<void> = Promise.resolve()
+  readonly cache = new RecordCache()
+  private readonly listeners = new Set<ChangeListener>()
+  private readonly watchSubs = new Set<{ scope: URI | null; cb: (e: WatchEvent) => void }>()
+  private unsubDriverWatch: Unsubscribe | null = null
 
   private constructor(driver: Driver) {
     this.driver = driver
-    this.index = new TupleIndex()
-    this.bus = new ChangeBus()
+    if (driver.watch) {
+      this.unsubDriverWatch = driver.watch(null, {}, (ev) => {
+        for (const sub of this.watchSubs) {
+          if (!sub.scope || ev.uri.ns === sub.scope.ns) {
+            if (!sub.scope || matchesScope(ev.uri, sub.scope)) sub.cb(ev)
+          }
+        }
+      })
+    }
   }
 
-  /** Opens a store over `opts.driver`, registering `opts.defs` in the index and in the driver. */
-  static async open(opts: StoreOptions): Promise<TupleStore> {
-    const store = new TupleStore(opts.driver)
-    for (const def of opts.defs ?? []) {
-      await store.putDef(def)
+  static async open(opts: StoreOptions): Promise<Store> {
+    const store = new Store(opts.driver)
+    if (opts.schemas && opts.schemas.length > 0) {
+      for (const def of opts.schemas) {
+        await store.define(def)
+      }
     }
     return store
   }
 
-  /**
-   * Loads every tuple under `scope` from the driver into the index. A no-op
-   * on a scope already hydrated, so a collection can call this on every
-   * bind without doing the scan twice.
-   */
-  async hydrate(scope: string): Promise<void> {
-    if (this.hydrated.has(scope)) return
-    for await (const t of this.driver.scanTuples(scope)) {
-      this.index.add(t)
-    }
-    this.hydrated.add(scope)
-  }
-
-  /** Registers a definition, in the index (for enforcement) and in the driver (for persistence). */
-  async putDef(def: Def): Promise<void> {
-    // Registers in memory first, synchronously up to the first await, so a
-    // caller that does not await this still gets enforcement on its next
-    // write. The driver write is the slow part and only affects durability.
-    this.defs.set(`${def.ns}/${def.schema}`, def)
-    await this.driver.putSchema(def)
-  }
-
-  /** The registered definition of `schema` (`ns/schema`), or `null` when none is registered. */
-  def(schema: string): Def | null {
-    return this.defs.get(schema) ?? null
-  }
-
-  /**
-   * Enforces, versions, and applies each mutation to the index, in order, so
-   * a later mutation in the same batch sees the effect of an earlier one.
-   * Fully rolls back the batch's index changes and rethrows on the first
-   * failure: an `ALREADY_EXISTS`, a `SCHEMA_VIOLATION`, or a `CONFLICT`.
-   */
-  private stage(mutations: Mutation[]): Staged {
-    const changes = new Set<ChangeKey>()
-    const events: WatchEvent[] = []
-    const driverOps: Mutation[] = []
-    const evolvedDefs: Def[] = []
-    const undos: Array<() => void> = []
-    const now = new Date()
-
-    try {
-      for (const raw of mutations) {
-        const m = normalizeMutation(raw)
-        const schema = schemaPath(m.path)
-        const exists = this.index.has(m.path)
-
-        if (m.op === 'create' && exists) {
-          throw alreadyExists(`a record already exists at ${m.path}`, { uri: m.path })
+  /** Loads a schema and all of its records and outgoing edges into the sync cache. */
+  async hydrate(schemaURI: string): Promise<void> {
+    const u = parseURI(schemaURI)
+    if (u.depth !== 2) throw invalidArgument(`hydrate expects a schema URI, got "${schemaURI}"`)
+    const schema = await this.driver.getSchema(u.ns, u.schema)
+    if (!schema) return
+    this.cache.setSchema(u.ns, schema)
+    const page = await this.driver.listRecords(u, { limit: 0 })
+    for (const rec of page.items) {
+      this.cache.setRecord(rec)
+      for (const [ename, eDef] of Object.entries(schema.edges)) {
+        if ((eDef.cardinality ?? 'many') === 'many') {
+          const links = await this.driver.neighbors(rec.uri, ename)
+          for (const link of links.items) this.cache.setLink(link)
         }
-        if (m.op === 'delete' && !exists) {
-          // No-op, per the four-op table. Still forwarded to the driver, which is idempotent here.
-          driverOps.push({ path: m.path, op: 'delete' })
-          continue
-        }
-
-        const def = this.def(schema)
-        const { mutation: enforced, def: evolvedDef } = enforce(m, def, exists)
-        if (evolvedDef) {
-          const prevDef = def
-          this.defs.set(schema, evolvedDef)
-          evolvedDefs.push(evolvedDef)
-          undos.push(() => {
-            if (prevDef) this.defs.set(schema, prevDef)
-            else this.defs.delete(schema)
-          })
-        }
-
-        const prevSnapshot = exists ? [...this.index.attrs(m.path)!.values()] : null
-        undos.push(() => {
-          this.index.removePath(m.path)
-          if (prevSnapshot) for (const t of prevSnapshot) this.index.add(t)
-        })
-
-        const sysTuples = stampVersion(this.index, enforced, now)
-
-        if (enforced.op === 'delete') {
-          const wholeDelete = (enforced.attrs?.length ?? 0) === 0
-          if (wholeDelete) {
-            const removedAttrs = (prevSnapshot ?? []).map((t) => t.attr)
-            for (const a of removedAttrs) {
-              this.index.remove(m.path, a)
-              changes.add(changeKey(m.path, a))
-            }
-            driverOps.push({ path: m.path, op: 'delete' })
-            const prevVersion = (prevSnapshot ?? []).find((t) => t.attr === '_version')?.value
-            events.push({
-              type: 'delete',
-              uri: `xdb://${m.path}`,
-              attrs: removedAttrs.filter((a) => !isSystemAttr(a)),
-              version: typeof prevVersion === 'bigint' ? Number(prevVersion) : ((prevVersion as number) ?? 0),
-            })
-          } else {
-            const removedAttrs = enforced.attrs ?? []
-            for (const a of removedAttrs) {
-              this.index.remove(m.path, a)
-              changes.add(changeKey(m.path, a))
-            }
-            for (const t of sysTuples) {
-              this.index.add(t)
-              changes.add(changeKey(m.path, t.attr))
-            }
-            driverOps.push({ path: m.path, op: 'delete', attrs: removedAttrs })
-            driverOps.push({ path: m.path, op: 'patch', tuples: sysTuples })
-            events.push({
-              type: 'put',
-              uri: `xdb://${m.path}`,
-              attrs: removedAttrs.filter((a) => !isSystemAttr(a)),
-              version: versionOf(sysTuples),
-            })
-          }
-          continue
-        }
-
-        if (enforced.op === 'put' && exists) this.index.removePath(m.path)
-        const finalTuples = [...(enforced.tuples ?? []), ...sysTuples]
-        for (const t of finalTuples) {
-          this.index.add(t)
-          changes.add(changeKey(m.path, t.attr))
-        }
-        driverOps.push({ path: m.path, op: enforced.op, tuples: finalTuples, version: enforced.version })
-        events.push({
-          type: 'put',
-          uri: `xdb://${m.path}`,
-          attrs: (enforced.tuples ?? []).map((t) => t.attr).filter((a) => !isSystemAttr(a)),
-          version: versionOf(sysTuples),
-        })
       }
-    } catch (err) {
-      for (let i = undos.length - 1; i >= 0; i--) undos[i]!()
-      throw err
     }
+    this.notify([{ schemaKey: schemaCacheKey(u.ns, u.schema), recordURI: u.toString(), kind: 'schema' }])
+  }
 
-    const undo = (): void => {
-      for (let i = undos.length - 1; i >= 0; i--) undos[i]!()
+  /** Subscribes to low-level cache change descriptors (used by collections & live queries). */
+  onChange(cb: ChangeListener): Unsubscribe {
+    this.listeners.add(cb)
+    return () => {
+      this.listeners.delete(cb)
     }
-    return { changes, events, undo, driverOps, evolvedDefs }
   }
 
-  /** Builds the reversed form of a watch event, from the index state after an undo. */
-  private reversalEvent(e: WatchEvent): WatchEvent {
-    const path = e.uri.startsWith('xdb://') ? e.uri.slice('xdb://'.length) : e.uri
-    const stillExists = this.index.has(path)
-    const versionTuple = this.index.get(path, '_version')?.value
-    const version = typeof versionTuple === 'bigint' ? Number(versionTuple) : ((versionTuple as number) ?? 0)
-    return { type: stillExists ? 'put' : 'delete', uri: e.uri, attrs: e.attrs, version }
+  /** Emits change descriptors to all listeners and live queries. */
+  notify(changes: readonly ChangeDescriptor[]): void {
+    if (changes.length === 0) return
+    for (const l of this.listeners) l(changes)
   }
 
-  /**
-   * Applies mutations to the index only, and returns an undo function plus
-   * the changes and watch events the batch produced. Runs enforcement and
-   * versioning, but never touches the driver and never publishes to the
-   * bus; the caller decides whether and when to do either.
-   */
-  applyLocal(mutations: Mutation[]): { undo: () => void; changes: Set<ChangeKey>; events: WatchEvent[] } {
-    const { changes, events, undo } = this.stage(mutations)
-    return { undo, changes, events }
-  }
-
-  /**
-   * Runs `fn` after every driver write already queued. A rejection is passed
-   * to the caller and does not block the writes behind it.
-   */
-  private enqueue(fn: () => Promise<void>): Promise<void> {
-    const run = this.writeQueue.then(fn, fn)
-    this.writeQueue = run.then(
-      () => undefined,
-      () => undefined,
-    )
-    return run
-  }
-
-  /**
-   * Applies mutations: enforcement and versioning per mutation, the index
-   * write, one bus commit, then the driver write. Inside a {@link tx}, the
-   * mutations are staged against the index and buffered instead; the
-   * enclosing `tx` commits the whole batch as one driver write and one
-   * publish.
-   *
-   * On a driver failure, restores the index to its state before this call,
-   * publishes the reversal, and rethrows the driver's error.
-   */
-  async apply(mutations: Mutation[]): Promise<void> {
-    const { changes, events, undo, driverOps, evolvedDefs } = this.stage(mutations)
-
-    if (this.txBuffer) {
-      const buf = this.txBuffer
-      for (const c of changes) buf.changes.add(c)
-      buf.events.push(...events)
-      buf.driverOps.push(...driverOps)
-      buf.evolvedDefs.push(...evolvedDefs)
-      buf.undos.push(undo)
-      return
-    }
-
-    this.bus.publish(changes, events)
-    return this.enqueue(async () => {
+  /** Applies a remote WatchEvent (from SyncEngine) into the store & cache without re-pushing. */
+  async applyRemoteEvent(ev: WatchEvent): Promise<void> {
+    const uri = ev.uri
+    const sk = schemaCacheKey(uri.ns, uri.schema)
+    if (ev.op === 'put' || ev.op === 'patch') {
+      if (!ev.data) return
+      const schema = await this.driver.getSchema(uri.ns, uri.schema)
+      const rec = fromWireRecord(
+        {
+          _uri: uri.toString(),
+          _version: ev.version ?? 0,
+          _updated: ev.ts.toISOString(),
+          ...ev.data,
+        } as WireRecord,
+        schema ?? undefined,
+      )
+      const prev = this.cache.getRecord(uri.ns, uri.schema, uri.id)
+      const stored = ev.op === 'put'
+        ? await this.driver.putRecord(rec)
+        : await this.driver.patchRecord(rec)
+      this.cache.setRecord(stored)
+      this.notify([
+        {
+          schemaKey: sk,
+          recordURI: uri.toString(),
+          kind: prev ? 'update' : 'insert',
+          changedFields: diffRecordFields(prev, stored),
+        },
+      ])
+    } else if (ev.op === 'delete') {
       try {
-        await this.persist(evolvedDefs, driverOps)
-      } catch (err) {
-        undo()
-        this.bus.publish(
-          changes,
-          events.map((e) => this.reversalEvent(e)),
-        )
-        throw err
+        await this.driver.deleteRecord(uri)
+      } catch {
+        // already deleted
       }
+      this.cache.deleteRecord(uri)
+      this.notify([{ schemaKey: sk, recordURI: uri.toString(), kind: 'delete' }])
+    } else if (ev.op === 'link' && ev.data?.edge && ev.data?.dst) {
+      const dst = parseURI(String(ev.data.dst))
+      const edge = String(ev.data.edge)
+      await this.driver.link(uri, edge, dst, ev.data.props as Record<string, XDBValue> | undefined)
+      this.cache.setLink({
+        src: uri,
+        edge,
+        dst,
+        ...(ev.data.props ? { props: ev.data.props as Record<string, XDBValue> } : {}),
+        updated: ev.ts,
+      })
+      this.notify([{ schemaKey: sk, recordURI: uri.toString(), kind: 'link', edge }])
+    } else if (ev.op === 'unlink' && ev.data?.edge && ev.data?.dst) {
+      const dst = parseURI(String(ev.data.dst))
+      const edge = String(ev.data.edge)
+      await this.driver.unlink(uri, edge, dst)
+      this.cache.deleteLink(uri, edge, dst)
+      this.notify([{ schemaKey: sk, recordURI: uri.toString(), kind: 'unlink', edge }])
+    }
+  }
+
+  /** Creates a reactive LiveQuery tracked by a field-level Footprint. */
+  live<T>(compute: (cache: RecordCache, fp: Footprint) => T[]): LiveQuery<T> {
+    let fp = new Footprint()
+    let current = compute(this.cache, fp)
+    const subs = new Set<(rows: T[]) => void>()
+
+    const unsub = this.onChange((changes) => {
+      if (!fp.matches(changes)) return
+      const nextFp = new Footprint()
+      const next = compute(this.cache, nextFp)
+      fp = nextFp
+      current = next
+      for (const cb of subs) cb(current)
     })
-  }
-
-  /** The raw tuple at `(path, attr)`, or `undefined` when absent. Reads the index. */
-  get(path: string, attr: string): Tuple | undefined {
-    return this.index.get(path, attr)
-  }
-
-  /** The decoded record at `path`, or `undefined` when it holds no tuples. */
-  record(path: string, opts?: { system?: boolean }): RecordObject | undefined {
-    const attrs = this.index.attrs(path)
-    if (!attrs) return undefined
-    return decodeRecord(attrs.values(), opts)
-  }
-
-  /**
-   * Lists the records of `q.scope`, filtered, and paginated. `q.filter` is a
-   * predicate over the decoded record. `q.limit` defaults to 20 and is capped
-   * at 1000. `q.offset` is zero-based. `q.fields` is not read here, matching
-   * the Go facade.
-   */
-  list(q: Query): Page<RecordObject> {
-    const limit = Math.min(q.limit ?? 20, 1000)
-    const offset = Math.max(q.offset ?? 0, 0)
-
-    const groups = groupByPath([...this.index.scan(q.scope)])
-    const matches: RecordObject[] = []
-    for (const tuples of groups.values()) {
-      const rec = decodeRecord(tuples, { system: true })
-      if (q.filter !== undefined && !q.filter(rec)) continue
-      matches.push(rec)
-    }
-
-    const total = matches.length
-    const items = matches.slice(offset, offset + limit)
-    const nextOffset = offset + items.length < total ? offset + limit : 0
-    return { items, total, nextOffset }
-  }
-
-  /** Runs a pattern query against the index and returns one row per matching context. */
-  query(q: PatternQuery): unknown[][] {
-    return runQuery(this.index, q)
-  }
-
-  /**
-   * A live view over `run`. `run` reads the index and records the schema and
-   * attribute pairs it read into the footprint it is given. The first
-   * subscriber triggers the first evaluation; the bus reruns `run`,
-   * coalesced, whenever a commit's changes overlap the last-recorded
-   * footprint. A subscriber is called only when the rerun's rows differ from
-   * the last delivery, compared by a JSON key.
-   */
-  live<T>(run: (index: TupleIndex, fp: Footprint) => T[]): LiveQuery<T> {
-    const store = this
-    let subscribers: Array<(rows: T[]) => void> = []
-    let lastRows: T[] = []
-    let lastKey: string | null = null
-    let unregister: Unsubscribe | null = null
-
-    const entry: LiveEntry = {
-      footprint: new Footprint(),
-      rerun(): void {
-        const fp = new Footprint()
-        const rows = run(store.index, fp)
-        entry.footprint = fp
-        const key = JSON.stringify(rows)
-        if (key === lastKey) return
-        lastKey = key
-        lastRows = rows
-        for (const cb of subscribers) cb(rows)
-      },
-    }
 
     return {
-      toArray(): T[] {
-        return run(store.index, new Footprint())
+      get value() {
+        return current
       },
-      subscribe(cb: (rows: T[]) => void): Unsubscribe {
-        if (subscribers.length === 0) {
-          const fp = new Footprint()
-          lastRows = run(store.index, fp)
-          entry.footprint = fp
-          lastKey = JSON.stringify(lastRows)
-          unregister = store.bus.register(entry)
-        }
-        subscribers = [...subscribers, cb]
-        cb(lastRows)
+      subscribe(cb) {
+        subs.add(cb)
         return () => {
-          subscribers = subscribers.filter((s) => s !== cb)
-          if (subscribers.length === 0 && unregister) {
-            unregister()
-            unregister = null
-          }
+          subs.delete(cb)
         }
+      },
+      dispose() {
+        subs.clear()
+        unsub()
       },
     }
   }
 
-  /** Subscribes to raw watch events whose record path falls inside `scope`. */
-  watch(scope: string, cb: (e: WatchEvent) => void): Unsubscribe {
-    return this.bus.watch(scope, cb)
+  // ---- Namespaces & Schemas ----
+
+  listNamespaces(): Promise<string[]> {
+    return this.driver.listNamespaces()
   }
 
-  /**
-   * Runs `fn` with this store. Every `apply` that `fn` makes is staged
-   * against the index immediately, so reads inside `fn` see prior writes in
-   * the same transaction, but the driver write and the bus publish are
-   * deferred until `fn` returns. The whole batch commits as one publish and,
-   * when the driver implements `tx`, one driver transaction. As a result, a
-   * live query reruns once for the transaction, not once per mutation inside it.
-   *
-   * If `fn` throws, or the deferred driver write fails, every mutation
-   * staged during the transaction is rolled back from the index. A failed
-   * driver write also publishes the reversal, matching `apply`. If the driver
-   * implements `tx`, a failed driver write also leaves none of the batch on disk.
-   */
-  async tx(fn: (t: TupleStore) => void | Promise<void>): Promise<void> {
-    if (this.txBuffer) throw unsupported('nested transactions are not supported')
-
-    const buf: TxBuffer = { changes: new Set(), events: [], driverOps: [], evolvedDefs: [], undos: [] }
-    this.txBuffer = buf
-    try {
-      await fn(this)
-    } catch (err) {
-      for (let i = buf.undos.length - 1; i >= 0; i--) buf.undos[i]!()
-      this.txBuffer = null
-      throw err
-    }
-    this.txBuffer = null
-
-    this.bus.publish(buf.changes, buf.events)
-    return this.enqueue(async () => {
-      try {
-        await this.persist(buf.evolvedDefs, buf.driverOps)
-      } catch (err) {
-        for (let i = buf.undos.length - 1; i >= 0; i--) buf.undos[i]!()
-        this.bus.publish(
-          buf.changes,
-          buf.events.map((e) => this.reversalEvent(e)),
-        )
-        throw err
-      }
-    })
+  async define(def: SchemaDef, ns?: string): Promise<void> {
+    const targetNS = ns ?? def.ns ?? ''
+    await this.driver.defineSchema(targetNS, def)
+    const stored = await this.driver.getSchema(targetNS, def.name)
+    if (stored) this.cache.setSchema(targetNS, stored)
+    this.notify([
+      { schemaKey: schemaCacheKey(targetNS, def.name), recordURI: newURI(targetNS, def.name).toString(), kind: 'schema' },
+    ])
   }
 
-  /**
-   * Writes a batch to the driver. When the batch has more than one write and
-   * the driver implements `tx`, the batch runs in one driver transaction, so
-   * a failed write leaves none of the batch on disk. A single write needs no
-   * transaction: `Driver.apply` is atomic.
-   */
-  private async persist(evolvedDefs: Def[], driverOps: Mutation[]): Promise<void> {
-    const write = async (d: Driver): Promise<void> => {
-      // A dynamic-mode write that added a field must persist the new
-      // definition, or a reopened store loses the inferred type.
-      for (const def of evolvedDefs) await d.putSchema(def)
-      for (const op of driverOps) await d.apply(op)
-    }
-    if (this.driver.tx && evolvedDefs.length + driverOps.length > 1) {
-      await this.driver.tx(write)
+  getSchema(uri: string): Promise<SchemaDef | null> {
+    const u = parseURI(uri)
+    if (u.depth !== 2) throw invalidArgument(`getSchema expects a schema URI, got "${uri}"`)
+    return this.driver.getSchema(u.ns, u.schema)
+  }
+
+  listSchemas(ns = ''): Promise<SchemaDef[]> {
+    return this.driver.listSchemas(ns)
+  }
+
+  async deleteSchema(uri: string): Promise<void> {
+    const u = parseURI(uri)
+    if (u.depth !== 2) throw invalidArgument(`deleteSchema expects a schema URI, got "${uri}"`)
+    await this.driver.deleteSchema(u.ns, u.schema)
+    this.cache.deleteSchema(u.ns, u.schema)
+    this.notify([{ schemaKey: schemaCacheKey(u.ns, u.schema), recordURI: u.toString(), kind: 'schema' }])
+  }
+
+  async plan(ns: string, desired: SchemaDef[]): Promise<Plan> {
+    if (this.driver.planSchemas) return this.driver.planSchemas(ns, desired)
+    const current = await this.driver.listSchemas(ns)
+    return diffSchemas(ns, current, desired)
+  }
+
+  async apply(plan: Plan, opts?: ApplyOptions): Promise<void> {
+    if (this.driver.applyPlan) {
+      await this.driver.applyPlan(plan, opts)
     } else {
-      await write(this.driver)
+      if (opts?.dryRun) return
+      for (const s of plan.desired) await this.driver.defineSchema(plan.ns, s)
+    }
+    if (!opts?.dryRun) {
+      for (const s of plan.desired) {
+        const stored = await this.driver.getSchema(plan.ns, s.name)
+        if (stored) this.cache.setSchema(plan.ns, stored)
+      }
+      this.notify(
+        plan.desired.map((s) => ({
+          schemaKey: schemaCacheKey(plan.ns, s.name),
+          recordURI: newURI(plan.ns, s.name).toString(),
+          kind: 'schema' as const,
+        })),
+      )
     }
   }
 
-  /** Closes the underlying driver, when it has a `close` method. */
+  // ---- Records ----
+
+  async get(uri: string, opts?: GetOptions): Promise<XDBRecord> {
+    const u = parseURI(uri)
+    if (u.depth !== 3) throw invalidArgument(`get expects a record URI, got "${uri}"`)
+    const rec = await this.driver.getRecord(u)
+    if (!rec) throw notFound(`record "${u.toString()}" not found`, { uri: u.toString() })
+    this.cache.setRecord(rec)
+    if (opts?.expand && opts.expand.length > 0) {
+      const expanded = await this.expandRecords([rec], opts.expand)
+      return expanded[0]!
+    }
+    return rec
+  }
+
+  async getMany(uris: string[], opts?: GetOptions): Promise<Map<string, XDBRecord>> {
+    if (uris.length === 0) return new Map()
+    const parsed = uris.map((raw) => {
+      const u = parseURI(raw)
+      if (u.depth !== 3) throw invalidArgument(`getMany expects record URIs, got "${raw}"`)
+      return u
+    })
+    let found: Map<string, XDBRecord>
+    if (this.driver.getRecords) {
+      found = await this.driver.getRecords(parsed)
+    } else {
+      found = new Map()
+      for (const u of parsed) {
+        const rec = await this.driver.getRecord(u)
+        if (rec) found.set(u.toString(), rec)
+      }
+    }
+    for (const rec of found.values()) this.cache.setRecord(rec)
+    if (opts?.expand && opts.expand.length > 0 && found.size > 0) {
+      const expanded = await this.expandRecords([...found.values()], opts.expand)
+      const out = new Map<string, XDBRecord>()
+      for (const r of expanded) out.set(r.uri.toString(), r)
+      return out
+    }
+    return found
+  }
+
+  async getField(uri: string): Promise<XDBValue> {
+    const u = parseURI(uri)
+    if (u.depth !== 4) throw invalidArgument(`getField expects an attribute URI, got "${uri}"`)
+    const val = await this.driver.getField(u)
+    if (val === null) throw notFound(`attribute "${u.toString()}" not found`, { uri: u.toString() })
+    return val
+  }
+
+  async list(uri: string, opts?: ListOptions): Promise<Page<XDBRecord>> {
+    const u = parseURI(uri)
+    if (u.depth !== 2) throw invalidArgument(`list expects a schema URI, got "${uri}"`)
+    if (opts?.expand && opts.expand.length > 0) {
+      const schema = await this.driver.getSchema(u.ns, u.schema)
+      if (schema) this.validateExpandEdges(schema, opts.expand)
+    }
+    const page = await this.driver.listRecords(u, opts)
+    for (const rec of page.items) this.cache.setRecord(rec)
+    if (opts?.expand && opts.expand.length > 0 && page.items.length > 0) {
+      const expanded = await this.expandRecords(page.items, opts.expand)
+      return { items: expanded, total: page.total, nextOffset: page.nextOffset }
+    }
+    return page
+  }
+
+  async put(
+    input: XDBRecord | { uri: string; attrs: Record<string, unknown> },
+    opts?: WriteOptions,
+  ): Promise<XDBRecord> {
+    const rec = toRecord(input)
+    const prev = this.cache.getRecord(rec.uri.ns, rec.uri.schema, rec.uri.id)
+    const stored = await this.driver.putRecord(rec, opts)
+    this.cache.setRecord(stored)
+    this.notify([
+      {
+        schemaKey: schemaCacheKey(stored.uri.ns, stored.uri.schema),
+        recordURI: stored.uri.toString(),
+        kind: prev ? 'update' : 'insert',
+        changedFields: diffRecordFields(prev, stored),
+      },
+    ])
+    return stored
+  }
+
+  async putMany(
+    inputs: Array<XDBRecord | { uri: string; attrs: Record<string, unknown> }>,
+  ): Promise<XDBRecord[]> {
+    if (inputs.length === 0) return []
+    const recs = inputs.map(toRecord)
+    const prevs = recs.map((r) => this.cache.getRecord(r.uri.ns, r.uri.schema, r.uri.id))
+    let stored: XDBRecord[]
+    if (this.driver.putRecords) {
+      stored = await this.driver.putRecords(recs)
+    } else {
+      stored = []
+      for (const r of recs) stored.push(await this.driver.putRecord(r))
+    }
+    const changes: ChangeDescriptor[] = []
+    stored.forEach((s, i) => {
+      this.cache.setRecord(s)
+      changes.push({
+        schemaKey: schemaCacheKey(s.uri.ns, s.uri.schema),
+        recordURI: s.uri.toString(),
+        kind: prevs[i] ? 'update' : 'insert',
+        changedFields: diffRecordFields(prevs[i], s),
+      })
+    })
+    this.notify(changes)
+    return stored
+  }
+
+  async patch(
+    input: XDBRecord | { uri: string; attrs: Record<string, unknown> },
+    opts?: WriteOptions,
+  ): Promise<XDBRecord> {
+    const rec = toRecord(input)
+    const prev = this.cache.getRecord(rec.uri.ns, rec.uri.schema, rec.uri.id)
+    const stored = await this.driver.patchRecord(rec, opts)
+    this.cache.setRecord(stored)
+    this.notify([
+      {
+        schemaKey: schemaCacheKey(stored.uri.ns, stored.uri.schema),
+        recordURI: stored.uri.toString(),
+        kind: prev ? 'update' : 'insert',
+        changedFields: diffRecordFields(prev, stored),
+      },
+    ])
+    return stored
+  }
+
+  async delete(uri: string, opts?: WriteOptions): Promise<void> {
+    const u = parseURI(uri)
+    if (u.depth !== 3) throw invalidArgument(`delete expects a record URI, got "${uri}"`)
+    await this.driver.deleteRecord(u, opts)
+    this.cache.deleteRecord(u)
+    this.notify([
+      { schemaKey: schemaCacheKey(u.ns, u.schema), recordURI: u.toString(), kind: 'delete' },
+    ])
+  }
+
+  async deleteMany(uris: string[]): Promise<void> {
+    if (uris.length === 0) return
+    const parsed = uris.map((raw) => {
+      const u = parseURI(raw)
+      if (u.depth !== 3) throw invalidArgument(`deleteMany expects record URIs, got "${raw}"`)
+      return u
+    })
+    if (this.driver.deleteRecords) {
+      await this.driver.deleteRecords(parsed)
+    } else {
+      for (const u of parsed) {
+        try {
+          await this.driver.deleteRecord(u)
+        } catch {
+          // ignore missing
+        }
+      }
+    }
+    const changes: ChangeDescriptor[] = []
+    for (const u of parsed) {
+      this.cache.deleteRecord(u)
+      changes.push({ schemaKey: schemaCacheKey(u.ns, u.schema), recordURI: u.toString(), kind: 'delete' })
+    }
+    this.notify(changes)
+  }
+
+  async deleteField(uri: string, opts?: WriteOptions): Promise<void> {
+    const u = parseURI(uri)
+    if (u.depth !== 4) throw invalidArgument(`deleteField expects an attribute URI, got "${uri}"`)
+    await this.driver.deleteField(u, opts)
+    const recURI = parseURI(u.recordURI())
+    const refreshed = await this.driver.getRecord(recURI)
+    if (refreshed) this.cache.setRecord(refreshed)
+    this.notify([
+      {
+        schemaKey: schemaCacheKey(u.ns, u.schema),
+        recordURI: recURI.toString(),
+        kind: 'update',
+        changedFields: new Set([u.attr]),
+      },
+    ])
+  }
+
+  // ---- Graph Edges ----
+
+  async link(src: string, edge: string, dst: string, props?: Record<string, XDBValue>): Promise<void> {
+    const s = parseURI(src)
+    const d = parseURI(dst)
+    await this.driver.link(s, edge, d, props)
+    this.cache.setLink({ src: s, edge, dst: d, ...(props ? { props } : {}), updated: new Date() })
+    this.notify([
+      { schemaKey: schemaCacheKey(s.ns, s.schema), recordURI: s.toString(), kind: 'link', edge },
+    ])
+  }
+
+  async unlink(src: string, edge: string, dst: string): Promise<void> {
+    const s = parseURI(src)
+    const d = parseURI(dst)
+    await this.driver.unlink(s, edge, d)
+    this.cache.deleteLink(s, edge, d)
+    this.notify([
+      { schemaKey: schemaCacheKey(s.ns, s.schema), recordURI: s.toString(), kind: 'unlink', edge },
+    ])
+  }
+
+  neighbors(src: string, edge: string, opts?: LinkListOptions): Promise<Page<Link>> {
+    return this.driver.neighbors(parseURI(src), edge, opts)
+  }
+
+  backlinks(dst: string, edge: string, opts?: LinkListOptions): Promise<Page<Link>> {
+    return this.driver.backlinks(parseURI(dst), edge, opts)
+  }
+
+  async walk(src: string, edge: string, opts?: WalkOptions): Promise<WalkNode[]> {
+    const start = parseURI(src)
+    if (this.driver.walk) return this.driver.walk(start, edge, opts)
+    // Driver-agnostic cycle-safe BFS fallback.
+    const maxDepth = opts?.maxDepth ?? 16
+    if (maxDepth <= 0) return []
+    const visited = new Set<string>([start.toString()])
+    const queue: Array<{ uri: URI; depth: number }> = [{ uri: start, depth: 0 }]
+    const results: WalkNode[] = []
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      if (cur.depth >= maxDepth) continue
+      const page = await this.driver.neighbors(cur.uri, edge)
+      for (const link of page.items) {
+        const dstStr = link.dst.toString()
+        if (!visited.has(dstStr)) {
+          visited.add(dstStr)
+          const d = cur.depth + 1
+          results.push({ uri: link.dst, depth: d })
+          queue.push({ uri: link.dst, depth: d })
+        }
+      }
+    }
+    results.sort((a, b) =>
+      a.depth !== b.depth
+        ? a.depth - b.depth
+        : a.uri.toString() < b.uri.toString()
+          ? -1
+          : a.uri.toString() > b.uri.toString()
+            ? 1
+            : 0,
+    )
+    return results
+  }
+
+  // ---- Transactions & Watch ----
+
+  async tx(ns: string, fn: (tx: Session) => Promise<void>): Promise<void> {
+    if (!this.driver.tx) {
+      throw unsupported('driver does not support transactions')
+    }
+    const checkNS = (u: URI) => {
+      if (u.ns !== ns) {
+        throw crossNamespaceTx(
+          `URI "${u.toString()}" is outside transaction namespace "${ns}"`,
+          { uri: u.toString() },
+        )
+      }
+    }
+    const pendingChanges: ChangeDescriptor[] = []
+    await this.driver.tx(ns, async (txDrv) => {
+      const txSession: Session = {
+        get: async (uri, opts) => {
+          const u = parseURI(uri)
+          checkNS(u)
+          const rec = await txDrv.getRecord(u)
+          if (!rec) throw notFound(`record "${u.toString()}" not found`, { uri: u.toString() })
+          if (opts?.expand?.length) {
+            return (await this.expandRecordsWithDriver(txDrv, [rec], opts.expand))[0]!
+          }
+          return rec
+        },
+        getMany: async (uris, opts) => {
+          const parsed = uris.map((r) => {
+            const u = parseURI(r)
+            checkNS(u)
+            return u
+          })
+          const found = txDrv.getRecords
+            ? await txDrv.getRecords(parsed)
+            : new Map(
+                (
+                  await Promise.all(parsed.map(async (u) => [u.toString(), await txDrv.getRecord(u)] as const))
+                ).filter((e): e is [string, XDBRecord] => e[1] !== null),
+              )
+          if (opts?.expand?.length && found.size > 0) {
+            const expanded = await this.expandRecordsWithDriver(txDrv, [...found.values()], opts.expand)
+            return new Map(expanded.map((r) => [r.uri.toString(), r]))
+          }
+          return found
+        },
+        getField: async (uri) => {
+          const u = parseURI(uri)
+          checkNS(u)
+          const val = await txDrv.getField(u)
+          if (val === null) throw notFound(`attribute "${u.toString()}" not found`, { uri: u.toString() })
+          return val
+        },
+        list: async (uri, opts) => {
+          const u = parseURI(uri)
+          checkNS(u)
+          return txDrv.listRecords(u, opts)
+        },
+        put: async (input, opts) => {
+          const rec = toRecord(input)
+          checkNS(rec.uri)
+          const stored = await txDrv.putRecord(rec, opts)
+          pendingChanges.push({
+            schemaKey: schemaCacheKey(stored.uri.ns, stored.uri.schema),
+            recordURI: stored.uri.toString(),
+            kind: 'update',
+          })
+          return stored
+        },
+        putMany: async (inputs) => {
+          const recs = inputs.map((i) => {
+            const r = toRecord(i)
+            checkNS(r.uri)
+            return r
+          })
+          const stored = txDrv.putRecords
+            ? await txDrv.putRecords(recs)
+            : await Promise.all(recs.map((r) => txDrv.putRecord(r)))
+          for (const s of stored) {
+            pendingChanges.push({
+              schemaKey: schemaCacheKey(s.uri.ns, s.uri.schema),
+              recordURI: s.uri.toString(),
+              kind: 'update',
+            })
+          }
+          return stored
+        },
+        patch: async (input, opts) => {
+          const rec = toRecord(input)
+          checkNS(rec.uri)
+          const stored = await txDrv.patchRecord(rec, opts)
+          pendingChanges.push({
+            schemaKey: schemaCacheKey(stored.uri.ns, stored.uri.schema),
+            recordURI: stored.uri.toString(),
+            kind: 'update',
+          })
+          return stored
+        },
+        delete: async (uri, opts) => {
+          const u = parseURI(uri)
+          checkNS(u)
+          await txDrv.deleteRecord(u, opts)
+          pendingChanges.push({
+            schemaKey: schemaCacheKey(u.ns, u.schema),
+            recordURI: u.toString(),
+            kind: 'delete',
+          })
+        },
+        deleteMany: async (uris) => {
+          const parsed = uris.map((r) => {
+            const u = parseURI(r)
+            checkNS(u)
+            return u
+          })
+          if (txDrv.deleteRecords) await txDrv.deleteRecords(parsed)
+          else for (const u of parsed) await txDrv.deleteRecord(u)
+          for (const u of parsed) {
+            pendingChanges.push({
+              schemaKey: schemaCacheKey(u.ns, u.schema),
+              recordURI: u.toString(),
+              kind: 'delete',
+            })
+          }
+        },
+        deleteField: async (uri, opts) => {
+          const u = parseURI(uri)
+          checkNS(u)
+          await txDrv.deleteField(u, opts)
+        },
+        link: async (src, edge, dst, props) => {
+          const s = parseURI(src)
+          checkNS(s)
+          await txDrv.link(s, edge, parseURI(dst), props)
+          pendingChanges.push({
+            schemaKey: schemaCacheKey(s.ns, s.schema),
+            recordURI: s.toString(),
+            kind: 'link',
+            edge,
+          })
+        },
+        unlink: async (src, edge, dst) => {
+          const s = parseURI(src)
+          checkNS(s)
+          await txDrv.unlink(s, edge, parseURI(dst))
+          pendingChanges.push({
+            schemaKey: schemaCacheKey(s.ns, s.schema),
+            recordURI: s.toString(),
+            kind: 'unlink',
+            edge,
+          })
+        },
+        neighbors: (src, edge, opts) => {
+          const s = parseURI(src)
+          checkNS(s)
+          return txDrv.neighbors(s, edge, opts)
+        },
+        backlinks: (dst, edge, opts) => txDrv.backlinks(parseURI(dst), edge, opts),
+        walk: (src, edge, opts) => this.walk(src, edge, opts),
+      }
+      await fn(txSession)
+    })
+
+    // Refresh touched schemas in cache after tx commits.
+    const touchedSchemas = new Set(pendingChanges.map((c) => c.schemaKey))
+    for (const sk of touchedSchemas) {
+      const [sNS, sName] = sk.split('/') as [string, string]
+      if (this.cache.schemas.has(sk)) {
+        const page = await this.driver.listRecords(newURI(sNS, sName))
+        const table = new Map<string, XDBRecord>()
+        for (const r of page.items) table.set(r.uri.id, r)
+        this.cache.records.set(sk, table)
+      }
+    }
+    this.notify(pendingChanges)
+  }
+
+  watch(scope: string, cb: (e: WatchEvent) => void, opts?: WatchOptions): Unsubscribe {
+    const parsed = scope ? parseURI(scope) : null
+    if (this.driver.watch) {
+      return this.driver.watch(parsed, opts, cb)
+    }
+    const sub = { scope: parsed, cb }
+    this.watchSubs.add(sub)
+    return () => {
+      this.watchSubs.delete(sub)
+    }
+  }
+
   async close(): Promise<void> {
-    if (this.driver.close) await this.driver.close()
+    if (this.unsubDriverWatch) {
+      this.unsubDriverWatch()
+      this.unsubDriverWatch = null
+    }
+    this.listeners.clear()
+    this.watchSubs.clear()
+    await this.driver.close()
+  }
+
+  // ---- Batched Expand helpers ----
+
+  private validateExpandEdges(schema: SchemaDef, expand: string[]): void {
+    if (schema.mode === 'kv') {
+      throw invalidArgument(`cannot expand edges on kv schema "${schema.name}"`)
+    }
+    for (const edgeName of expand) {
+      const eDef = schema.edges[edgeName]
+      if (!eDef || (eDef.cardinality ?? 'many') !== 'single') {
+        throw invalidArgument(`"${edgeName}" is not a single edge on schema "${schema.name}"`)
+      }
+    }
+  }
+
+  private expandRecords(recs: readonly XDBRecord[], expand: string[]): Promise<XDBRecord[]> {
+    return this.expandRecordsWithDriver(this.driver, recs, expand)
+  }
+
+  private async expandRecordsWithDriver(
+    drv: Driver,
+    recs: readonly XDBRecord[],
+    expand: string[],
+  ): Promise<XDBRecord[]> {
+    const schemas = new Map<string, SchemaDef>()
+    const targetURIs = new Map<string, URI>()
+
+    for (const rec of recs) {
+      const sk = schemaCacheKey(rec.uri.ns, rec.uri.schema)
+      let s = schemas.get(sk)
+      if (!s) {
+        const fetched = await drv.getSchema(rec.uri.ns, rec.uri.schema)
+        if (!fetched) continue
+        this.validateExpandEdges(fetched, expand)
+        schemas.set(sk, fetched)
+        s = fetched
+      }
+      for (const edgeName of expand) {
+        const eDef = s.edges[edgeName]
+        if (!eDef) continue
+        const targetID = rec.attrs[edgeName]
+        if (typeof targetID === 'string') {
+          const tu = newURI(rec.uri.ns, eDef.target, targetID)
+          targetURIs.set(tu.toString(), tu)
+        }
+      }
+    }
+
+    if (targetURIs.size === 0) return [...recs]
+
+    const targetList = [...targetURIs.values()]
+    const fetchedTargets = drv.getRecords
+      ? await drv.getRecords(targetList)
+      : new Map(
+          (
+            await Promise.all(targetList.map(async (u) => [u.toString(), await drv.getRecord(u)] as const))
+          ).filter((e): e is [string, XDBRecord] => e[1] !== null),
+        )
+
+    return recs.map((rec) => {
+      const s = schemas.get(schemaCacheKey(rec.uri.ns, rec.uri.schema))
+      if (!s) return rec
+      const nextAttrs: Record<string, unknown> = { ...rec.attrs }
+      let changed = false
+      for (const edgeName of expand) {
+        const eDef = s.edges[edgeName]
+        if (!eDef) continue
+        const targetID = rec.attrs[edgeName]
+        if (typeof targetID !== 'string') continue
+        const tu = newURI(rec.uri.ns, eDef.target, targetID).toString()
+        const targetRec = fetchedTargets.get(tu)
+        if (targetRec) {
+          nextAttrs[edgeName] = { id: targetRec.uri.id, ...targetRec.attrs }
+          changed = true
+        }
+      }
+      return changed
+        ? newRecord(rec.uri, nextAttrs, { version: rec.version, updated: rec.updated })
+        : rec
+    })
   }
 }
 
-/** The `_version` value of a stamped tuple set, as a `number`. */
-function versionOf(sysTuples: Tuple[]): number {
-  const v = sysTuples.find((t) => t.attr === '_version')?.value
-  return typeof v === 'bigint' ? Number(v) : ((v as number) ?? 0)
+function matchesScope(target: URI, scope: URI): boolean {
+  if (target.ns !== scope.ns) return false
+  if (scope.schema && target.schema !== scope.schema) return false
+  if (scope.id && target.id !== scope.id) return false
+  return true
 }
