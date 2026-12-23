@@ -1,6 +1,6 @@
 # xdb.js (`@xdb-dev/xdb`)
 
-One schema, one grammar. The TypeScript and browser edition of [XDB](https://github.com/xdb-dev/xdb).
+One schema, one grammar. The TypeScript and browser edition of [XDB](https://github.com/xdb-dev/xdb). Read the docs at [xdb.dev/docs/js](https://xdb.dev/docs/js/).
 
 Data is stored as typed records (`strict` or `kv`), first-class graph edges (`single`, `many`, `*`), and cursor-based `Watch` events. On top sits an optimistic synchronous `Collection` layer (with Zod / Standard Schema), a fluent join query builder with field-level reactivity, React 19 hooks, and a transport-agnostic `SyncAdapter` for `xdb` and LittleWork daemons.
 
