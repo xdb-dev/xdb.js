@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XDB.js — v0.2 Redesign Architecture Spec</title>
+<style>
+  :root {
+    --bg: var(--background, #ffffff);
+    --fg: var(--foreground, #111318);
+    --surface: var(--card, #f7f8fa);
+    --surface-fg: var(--card-foreground, #111318);
+    --sub: var(--muted, #eef0f4);
+    --sub-fg: var(--muted-foreground, #5a6270);
+    --acc: var(--primary, #2563eb);
+    --acc-fg: var(--primary-foreground, #ffffff);
+    --line: var(--border, #e2e6ee);
+    --rad: var(--radius, 10px);
+    --c1: var(--chart-1, #2563eb);
+    --c2: var(--chart-2, #0d9488);
+    --c3: var(--chart-3, #7c3aed);
+    --warn: #d97706;
+    --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 20px;
+    font-family: var(--sans);
+    color: var(--fg);
+    background: var(--bg);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1040px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 18px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--rad);
+  }
+
+  .topbar-meta { display: flex; flex-direction: column; gap: 3px; }
+  .topbar-title { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; }
+  .topbar-sub { font-size: 12.5px; color: var(--sub-fg); }
+
+  .segmented {
+    display: inline-flex;
+    background: var(--sub);
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    gap: 2px;
+  }
+
+  .segmented button {
+    border: 0;
+    background: transparent;
+    color: var(--sub-fg);
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .segmented button.active {
+    background: var(--acc);
+    color: var(--acc-fg);
+  }
+
+  section {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--rad);
+    padding: 18px;
+  }
+
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+  .sec-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--sub-fg);
+    background: var(--sub);
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+  }
+
+  p { margin: 0 0 10px; color: var(--surface-fg); }
+  p:last-child { margin-bottom: 0; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+
+  .card {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 13px 14px;
+  }
+
+  .card-title {
+    font-size: 13px;
+    font-weight: 650;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+  }
+  .b-c1 { color: var(--c1); border-color: color-mix(in srgb, var(--c1) 40%, var(--line)); background: color-mix(in srgb, var(--c1) 8%, transparent); }
+  .b-c2 { color: var(--c2); border-color: color-mix(in srgb, var(--c2) 40%, var(--line)); background: color-mix(in srgb, var(--c2) 8%, transparent); }
+  .b-c3 { color: var(--c3); border-color: color-mix(in srgb, var(--c3) 40%, var(--line)); background: color-mix(in srgb, var(--c3) 8%, transparent); }
+  .b-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, transparent); }
+
+  ul.clean { margin: 6px 0 0; padding-left: 16px; font-size: 12.8px; color: var(--sub-fg); }
+  ul.clean li { margin-bottom: 4px; }
+  ul.clean strong { color: var(--fg); }
+
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--sub);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  pre {
+    margin: 8px 0 0;
+    padding: 12px 14px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--fg);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.8px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  th {
+    background: var(--sub);
+    font-weight: 650;
+    font-size: 12px;
+    color: var(--sub-fg);
+  }
+  tr:last-child td { border-bottom: 0; }
+
+  .svg-box {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+  }
+
+  .panel { display: none; }
+  .panel.active { display: flex; flex-direction: column; gap: 16px; }
+
+  .milestone {
+    display: grid;
+    grid-template-columns: 28px 1fr auto;
+    gap: 10px;
+    align-items: start;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .m-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--acc);
+    color: var(--acc-fg);
+    font-weight: 700;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .m-stack { display: flex; flex-direction: column; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="topbar-meta">
+      <div class="topbar-title">@xdb-dev/xdb (xdb.js) — v0.2 Architecture Spec</div>
+      <div class="topbar-sub">Records, strict/kv schemas, graph edges, JSON filters, and Watch underneath — optimistic collections, fluent joins, React live queries, and SyncAdapter on top.</div>
+    </div>
+    <div class="segmented" role="tablist" aria-label="Architecture views">
+      <button class="active" data-tab="overview" role="tab" aria-selected="true">Architecture</button>
+      <button data-tab="dx" role="tab" aria-selected="false">API &amp; DX</button>
+      <button data-tab="storage" role="tab" aria-selected="false">Drivers &amp; Sync</button>
+      <button data-tab="plan" role="tab" aria-selected="false">Build Plan</button>
+    </div>
+  </div>
+
+  <!-- TAB 1: ARCHITECTURE -->
+  <div id="tab-overview" class="panel active">
+    <section>
+      <div class="sec-head">
+        <h2>1. Layered Architecture (Designed End State)</h2>
+        <span class="sec-tag">zero tuples · zero datalog · browser + memory first</span>
+      </div>
+      <div class="svg-box">
+        <svg viewBox="0 0 920 310" width="100%" height="auto" font-family="var(--sans)" font-size="12">
+          <!-- Layer 4: React & Sync -->
+          <rect x="16" y="14" width="430" height="58" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+          <text x="32" y="37" font-weight="700" fill="#1e40af">React Hooks (@xdb-dev/xdb/react)</text>
+          <text x="32" y="56" font-size="11" fill="#475569">XDBProvider · useLiveQuery · useRecord · useWatch</text>
+
+          <rect x="474" y="14" width="430" height="58" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+          <text x="490" y="37" font-weight="700" fill="#5b21b6">Sync Engine (@xdb-dev/xdb/sync)</text>
+          <text x="490" y="56" font-size="11" fill="#475569">Transport-agnostic SyncAdapter (pull / push / subscribe) over Watch events</text>
+
+          <!-- Layer 3: Collections & Fluent Query -->
+          <rect x="16" y="92" width="430" height="62" rx="8" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.3"/>
+          <text x="32" y="115" font-weight="700" fill="#115e59">Optimistic Collections (src/collection/)</text>
+          <text x="32" y="134" font-size="11" fill="#475569">createCollection · Zod / Standard Schema · sync insert/update/delete · link/walk</text>
+
+          <rect x="474" y="92" width="430" height="62" rx="8" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.3"/>
+          <text x="490" y="115" font-weight="700" fill="#115e59">Fluent Join Builder &amp; Live Queries (src/builder/)</text>
+          <text x="490" y="134" font-size="11" fill="#475569">q.from().join().where().select().orderBy() · compiles to Record/Edge scans + Footprint</text>
+
+          <!-- Layer 2: Store & In-Memory Cache -->
+          <rect x="16" y="174" width="888" height="62" rx="8" fill="#f8fafc" stroke="#334155" stroke-width="1.4"/>
+          <text x="32" y="197" font-weight="700" fill="#0f172a">Store, Tx &amp; Reactive Cache (src/store/ + src/core/)</text>
+          <text x="32" y="216" font-size="11" fill="#475569">URI · 7 Kinds · Record (_uri/_version/_updated) · SchemaDef (strict|kv) · Plan/Apply · JSON Filter (3VL + icontains) · Batch · Watch</text>
+
+          <!-- Layer 1: Drivers -->
+          <rect x="16" y="254" width="280" height="44" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.3"/>
+          <text x="156" y="273" text-anchor="middle" font-weight="700" fill="#1e40af">memory() Driver</text>
+          <text x="156" y="289" text-anchor="middle" font-size="10.5" fill="#64748b">tests, SSR, ephemeral</text>
+
+          <rect x="320" y="254" width="280" height="44" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.3"/>
+          <text x="460" y="273" text-anchor="middle" font-weight="700" fill="#1e40af">idb(name) Driver</text>
+          <text x="460" y="289" text-anchor="middle" font-size="10.5" fill="#64748b">IndexedDB: schemas · records · edges · events</text>
+
+          <rect x="624" y="254" width="280" height="44" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-dasharray="5 4" stroke-width="1.3"/>
+          <text x="764" y="273" text-anchor="middle" font-weight="700" fill="#64748b">Future Drivers (Driver Contract)</text>
+          <text x="764" y="289" text-anchor="middle" font-size="10.5" fill="#94a3b8">node:sqlite · better-sqlite3 · pg · OPFS</text>
+
+          <!-- Arrows -->
+          <line x1="230" y1="72" x2="230" y2="92" stroke="#64748b" stroke-width="1.2"/>
+          <line x1="689" y1="72" x2="689" y2="174" stroke="#7c3aed" stroke-width="1.2" stroke-dasharray="3 3"/>
+          <line x1="230" y1="154" x2="230" y2="174" stroke="#64748b" stroke-width="1.2"/>
+          <line x1="620" y1="154" x2="620" y2="174" stroke="#64748b" stroke-width="1.2"/>
+          <line x1="156" y1="236" x2="156" y2="254" stroke="#334155" stroke-width="1.2"/>
+          <line x1="460" y1="236" x2="460" y2="254" stroke="#334155" stroke-width="1.2"/>
+          <line x1="764" y1="236" x2="764" y2="254" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="3 3"/>
+        </svg>
+      </div>
+    </section>
+
+    <section>
+      <div class="sec-head">
+        <h2>2. What Changes from v1 to v0.2</h2>
+        <span class="sec-tag">1:1 parity with Go xdb v0.2</span>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Area</th><th>Old xdb.js (v1)</th><th>Redesigned xdb.js (v0.2)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Data model</strong></td>
+            <td>Tuples <code>(path, attr, value)</code>, <code>_id</code>/<code>_ns</code>/<code>_schema</code></td>
+            <td>Immutable <code>Record</code> with <code>_uri</code> (<code>xdb://[ns]/schema/id</code>), <code>_version</code>, <code>_updated</code>, and 7 scalar/JSON kinds</td>
+          </tr>
+          <tr>
+            <td><strong>Schemas</strong></td>
+            <td><code>dynamic</code>, <code>flexible</code>, <code>strict</code>; no migrations</td>
+            <td><code>strict</code> (typed fields + edges) and <code>kv</code> (arbitrary attributes); declarative <code>Plan</code> / <code>Apply</code> with <code>dryRun</code> and <code>allowDestructive</code></td>
+          </tr>
+          <tr>
+            <td><strong>Relationships</strong></td>
+            <td>Ad-hoc ID strings joined by datalog variables</td>
+            <td>First-class <code>single</code> (FK + inline <code>expand</code> on <code>get</code>/<code>getMany</code>/<code>list</code>), <code>many</code> (with props), and <code>*</code> polymorphic edges + <code>neighbors</code>, <code>backlinks</code>, cycle-safe <code>walk</code></td>
+          </tr>
+          <tr>
+            <td><strong>Queries</strong></td>
+            <td>Datalog tuple engine (<code>?p</code>, <code>?u</code>) + builder compiler</td>
+            <td>JSON <code>Filter</code> AST (SQL 3VL + <code>icontains</code>) for <code>Store.list</code>; fluent <code>q.from().join().where()</code> executes directly on Record &amp; Edge indexes with record/edge <code>Footprint</code></td>
+          </tr>
+          <tr>
+            <td><strong>Batching</strong></td>
+            <td>Tuple-array apply only</td>
+            <td><code>getMany</code>, <code>putMany</code> (parent-first FK order), <code>deleteMany</code> (child-first FK order), single-namespace <code>Tx</code></td>
+          </tr>
+          <tr>
+            <td><strong>Sync</strong></td>
+            <td><code>src/sync/daemon.ts</code> (HTTP JSON-RPC to removed daemon)</td>
+            <td>Transport-agnostic <code>SyncAdapter</code> over cursor-based <code>Watch</code> events with origin dedup and conflict handling</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <div class="sec-head">
+        <h2>3. Package Exports</h2>
+        <span class="sec-tag">package.json</span>
+      </div>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-title"><code>@xdb-dev/xdb</code> <span class="badge b-c1">core</span></div>
+          <p style="font-size:12.5px;color:var(--sub-fg)"><code>createDB</code>, <code>Store</code>, <code>createCollection</code>, <code>createTransaction</code>, <code>query</code>, filter builders, <code>URI</code>, <code>Schema</code>, <code>XDBError</code>, <code>memory</code>.</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><code>@xdb-dev/xdb/idb</code> <span class="badge b-c2">driver</span></div>
+          <p style="font-size:12.5px;color:var(--sub-fg)">IndexedDB driver (<code>idb(name, opts?)</code>) with atomic per-namespace writes and persistent event log.</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><code>@xdb-dev/xdb/memory</code> <span class="badge b-c2">driver</span></div>
+          <p style="font-size:12.5px;color:var(--sub-fg)">In-memory reference driver implementing all optional capabilities (<code>Tx</code>, <code>Walk</code>, <code>Migration</code>, <code>Watch</code>, <code>BatchGet</code>, <code>BatchWrite</code>).</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><code>@xdb-dev/xdb/react</code> <span class="badge b-c3">ui</span></div>
+          <p style="font-size:12.5px;color:var(--sub-fg)"><code>XDBProvider</code>, <code>useDB</code>, <code>useLiveQuery</code>, <code>useRecord</code>, <code>useWatch</code>.</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><code>@xdb-dev/xdb/sync</code> <span class="badge b-c3">sync</span></div>
+          <p style="font-size:12.5px;color:var(--sub-fg)"><code>SyncAdapter</code> interface, <code>SyncEngine</code>, checkpoint store, and in-memory test adapter.</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><code>@xdb-dev/xdb/drivertest</code> <span class="badge b-warn">test</span></div>
+          <p style="font-size:12.5px;color:var(--sub-fg)">Conformance suite (mirrors Go <code>driver/drivertest</code>) verifying any custom JS/TS <code>Driver</code>.</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- TAB 2: API & DX -->
+  <div id="tab-dx" class="panel">
+    <section>
+      <div class="sec-head">
+        <h2>Optimistic Collections + First-Class Edges</h2>
+        <span class="sec-tag">sync memory · async persist · auto rollback</span>
+      </div>
+      <p>Collections keep the synchronous, optimistic TanStack DB DX while declaring real XDB v0.2 schemas and edges. Single edges validate referential integrity and hydrate via <code>expand</code>; many/polymorphic edges expose <code>link</code>, <code>unlink</code>, <code>neighbors</code>, <code>backlinks</code>, and <code>walk</code>.</p>
+      <pre>import { z } from 'zod'
+import { createDB, createCollection, eq, gt, icontains, and } from '@xdb-dev/xdb'
+import { idb } from '@xdb-dev/xdb/idb'
+
+const User = z.object({
+  id: z.string(),
+  name: z.string(),
+  active: z.boolean().default(true),
+})
+
+const Post = z.object({
+  id: z.string(),
+  title: z.string(),
+  author: z.string(), // single edge target ID
+  views: z.number().int().default(0),
+})
+
+const users = createCollection({ uri: 'xdb://app/users', schema: User })
+const posts = createCollection({
+  uri: 'xdb://app/posts',
+  schema: Post,
+  edges: {
+    author: { target: 'users', cardinality: 'single', required: true },
+    tags:   { target: 'tags',  cardinality: 'many' },
+    mentions: { target: '*' },
+  },
+})
+
+const db = await createDB({ driver: idb('myapp'), collections: { users, posts } })
+
+// Synchronous optimistic writes; driver persists asynchronously (rolls back on error)
+users.insert({ id: 'u-1', name: 'Ada' })
+posts.insert({ id: 'p-1', title: 'First principles', author: 'u-1' })
+posts.update('p-1', (d) =&gt; { d.views += 1 })
+
+// Inline single-edge expansion (sync from cache or async via Store)
+posts.get('p-1', { expand: ['author'] })
+// =&gt; { _uri: 'xdb://app/posts/p-1', _version: 2, ..., author: { id: 'u-1', name: 'Ada', active: true } }
+
+// Graph edges
+await posts.link('p-1', 'tags', 'xdb://app/tags/ts', { pinned: true })
+const related = await posts.walk('p-1', 'mentions', { maxDepth: 4 })</pre>
+    </section>
+
+    <section>
+      <div class="sec-head">
+        <h2>Fluent Live Queries + Lower-Level Record &amp; JSON Filter API</h2>
+        <span class="sec-tag">no datalog · direct record &amp; edge scans</span>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">Fluent Builder + React <span class="badge b-c2">reactive</span></div>
+          <pre>const popular = db.live((q) =&gt;
+  q.from({ post: posts })
+   .join({ user: users }, ({ post, user }) =&gt; eq(post.author, user.id))
+   .where(({ post, user }) =&gt;
+     and(gt(post.views, 100), icontains(post.title, 'xdb'), eq(user.active, true))
+   )
+   .select(({ post, user }) =&gt; ({
+     id: post.id, title: post.title, by: user.name,
+   }))
+   .orderBy(({ post }) =&gt; post.views, 'desc')
+   .limit(20),
+)
+
+// React hook subscribes via Footprint invalidation
+const { data } = useLiveQuery((q) =&gt;
+  q.from({ post: posts }).where(({ post }) =&gt; gt(post.views, 100))
+)</pre>
+        </div>
+        <div class="card">
+          <div class="card-title">Direct Store / JSON Filter API <span class="badge b-c1">xdb v0.2</span></div>
+          <pre>// Matches Go xdb &amp; LittleWork JSON filter syntax 1:1
+const page = await db.store.list('xdb://app/posts', {
+  filter: {
+    $and: [
+      { views: { gte: 100 } },
+      { title: { icontains: 'xdb' } },
+    ],
+  },
+  expand: ['author'],
+  orderBy: ['-views'],
+  limit: 20,
+})
+
+// Batched multi-get &amp; multi-write
+const map = await db.store.getMany(['xdb://app/posts/p-1', 'xdb://app/posts/p-2'])
+await db.store.putMany([recA, recB]) // parent-first FK ordering</pre>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- TAB 3: DRIVERS & SYNC -->
+  <div id="tab-storage" class="panel">
+    <section>
+      <div class="sec-head">
+        <h2>Driver Contract &amp; IndexedDB Storage Layout</h2>
+        <span class="sec-tag">storage-neutral · atomic IDB tx</span>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">Driver Interfaces <span class="badge b-c1">matches Go xdb</span></div>
+          <ul class="clean">
+            <li><strong>Required <code>Driver</code></strong>: <code>listNamespaces</code>, <code>defineSchema</code>, <code>getSchema</code>, <code>listSchemas</code>, <code>deleteSchema</code>, <code>getRecord</code>, <code>getField</code>, <code>listRecords</code>, <code>putRecord</code>, <code>patchRecord</code>, <code>deleteRecord</code>, <code>deleteField</code>, <code>link</code>, <code>unlink</code>, <code>neighbors</code>, <code>backlinks</code>, <code>close</code>.</li>
+            <li><strong>Optional capabilities</strong> (duck-typed): <code>TxDriver</code> (<code>tx</code>), <code>WalkDriver</code> (<code>walk</code>), <code>MigrationDriver</code> (<code>planSchemas</code>, <code>applyPlan</code>), <code>WatchDriver</code> (<code>watch</code>), <code>BatchGetDriver</code> (<code>getRecords</code>), <code>BatchWriteDriver</code> (<code>putRecords</code>, <code>deleteRecords</code>).</li>
+            <li><strong>Fallbacks</strong>: <code>Store</code> provides cycle-safe BFS for <code>walk</code>, pure <code>diffSchemas</code> for plans, and loop fallbacks for batch ops when a driver omits an optional capability.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="card-title">IndexedDB Object Stores (<code>idb(name)</code>) <span class="badge b-c2">4 stores</span></div>
+          <ul class="clean">
+            <li><strong><code>schemas</code></strong> — key <code>[ns, name]</code>; holds serialized <code>SchemaDef</code> + <code>revision</code>.</li>
+            <li><strong><code>records</code></strong> — key <code>_uri</code>; index <code>by_ns_schema</code> on <code>[ns, schema]</code>; stores flat attributes + <code>_version</code> + <code>_updated</code>.</li>
+            <li><strong><code>edges</code></strong> — key <code>[ns, srcSchema, srcId, rel, dstUri]</code>; index <code>by_dst</code> on <code>[dstUri, rel]</code> for fast backlinks &amp; cascade delete.</li>
+            <li><strong><code>events</code></strong> — autoIncrement <code>seq</code> cursor; index <code>by_ns</code>; written inside the same IDB transaction as every mutation for lossless <code>watch</code> &amp; <code>SyncAdapter</code> replay.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="sec-head">
+        <h2>Transport-Agnostic SyncAdapter</h2>
+        <span class="sec-tag">replaces src/sync/daemon.ts</span>
+      </div>
+      <p>Because Go <code>xdb</code> v0.2 dropped the daemon, <code>@xdb-dev/xdb/sync</code> defines a minimal, transport-agnostic <code>SyncAdapter</code> contract over cursor-based <code>Watch</code> events. Callers can plug in HTTP/REST, WebSockets, SSE, LittleWork RPC, or BroadcastChannel.</p>
+      <pre>export interface SyncAdapter {
+  /** Fetch remote events since cursor for the given namespace or schema scope. */
+  pull(scope: string, cursor: string | null): Promise&lt;{
+    events: WatchEvent[]
+    cursor: string
+  }&gt;
+
+  /** Push locally originated events. Returns accepted event IDs and any version conflicts. */
+  push(events: WatchEvent[]): Promise&lt;{
+    accepted: string[]
+    conflicts?: SyncConflict[]
+  }&gt;
+
+  /** Optional live push channel (SSE, WebSocket, BroadcastChannel) to trigger pulls or deliver events. */
+  subscribe?(scope: string, onEvents: (events: WatchEvent[], cursor: string) =&gt; void): Unsubscribe
+}
+
+// Usage:
+const sync = createSyncEngine({ store: db.store, adapter: myHttpAdapter, scopes: ['xdb://app'] })
+await sync.start()</pre>
+    </section>
+  </div>
+
+  <!-- TAB 4: BUILD PLAN -->
+  <div id="tab-plan" class="panel">
+    <section>
+      <div class="sec-head">
+        <h2>Incremental Build Order (One Layer at a Time)</h2>
+        <span class="sec-tag">bottom-up · tests at every layer</span>
+      </div>
+      <div class="m-stack">
+        <div class="milestone">
+          <div class="m-num">1</div>
+          <div>
+            <strong>Core Model, Schemas, Plans &amp; JSON Filter (<code>src/core/</code>)</strong>
+            <div style="font-size:12.5px;color:var(--sub-fg)">URI parser/formatter, 7 value kinds, immutable <code>Record</code>, <code>SchemaDef</code> (<code>strict</code>/<code>kv</code>, fields, edges), <code>diffSchemas</code>/<code>Plan</code>, JSON <code>Filter</code> parser &amp; SQL 3VL evaluator (with <code>icontains</code>), <code>XDBError</code>. Full unit tests.</div>
+          </div>
+          <span class="badge b-c1">Layer 1</span>
+        </div>
+        <div class="milestone">
+          <div class="m-num">2</div>
+          <div>
+            <strong>Store, Edges, Watch &amp; Drivers (<code>src/store/</code>, <code>src/drivers/</code>, <code>src/drivertest/</code>)</strong>
+            <div style="font-size:12.5px;color:var(--sub-fg)"><code>Store</code>/<code>Tx</code> with in-memory record + edge cache, optimistic apply/rollback, <code>expand</code>, <code>getMany</code>/<code>putMany</code>/<code>deleteMany</code>, <code>link</code>/<code>unlink</code>/<code>neighbors</code>/<code>backlinks</code>/<code>walk</code>, cursor <code>watch</code>. Implement <code>memory()</code> and <code>idb()</code> + shared <code>drivertest</code> conformance suite.</div>
+          </div>
+          <span class="badge b-c2">Layer 2</span>
+        </div>
+        <div class="milestone">
+          <div class="m-num">3</div>
+          <div>
+            <strong>Optimistic Collections, Fluent Join Builder &amp; React (<code>src/collection/</code>, <code>src/builder/</code>, <code>src/react/</code>)</strong>
+            <div style="font-size:12.5px;color:var(--sub-fg)">Re-back <code>createCollection</code> (Zod/Standard Schema -&gt; <code>SchemaDef</code> + edges), <code>createTransaction</code>, fluent <code>QueryBuilder</code> over record/edge indexes (removing tuple index &amp; datalog), record/edge <code>Footprint</code>, and React <code>useLiveQuery</code>/<code>useRecord</code>.</div>
+          </div>
+          <span class="badge b-c3">Layer 3</span>
+        </div>
+        <div class="milestone">
+          <div class="m-num">4</div>
+          <div>
+            <strong>SyncAdapter, Interactive Playground &amp; Docs (<code>src/sync/</code>, <code>demo/</code>, <code>docs/</code>, <code>README.md</code>)</strong>
+            <div style="font-size:12.5px;color:var(--sub-fg)">Replace <code>daemon.ts</code> with <code>SyncAdapter</code> + <code>SyncEngine</code> + tests; update <code>demo/</code> (<code>dx.html</code>), <code>README.md</code>, and concept/howto docs. Run full <code>pnpm check</code>.</div>
+          </div>
+          <span class="badge b-warn">Layer 4</span>
+        </div>
+      </div>
+    </section>
+  </div>
+
+</div>
+
+<script>
+  const tabs = document.querySelectorAll('[role="tab"]');
+  const panels = {
+    overview: document.getElementById('tab-overview'),
+    dx: document.getElementById('tab-dx'),
+    storage: document.getElementById('tab-storage'),
+    plan: document.getElementById('tab-plan'),
+  };
+  tabs.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      tabs.forEach((b) => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+      });
+      Object.values(panels).forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      btn.setAttribute('aria-selected', 'true');
+      panels[btn.dataset.tab]?.classList.add('active');
+    });
+  });
+</script>
+</body>
+</html>
