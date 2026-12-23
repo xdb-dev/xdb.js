@@ -1,493 +1,465 @@
 /**
- * The collection: the developer-facing view over one schema's worth of
- * records in a bound `TupleStore`. A collection holds no data of its own —
- * every read and write goes straight to the store — so binding it to a
- * store is a prerequisite for everything except construction. Matches
- * TanStack DB's collection surface: `insert`/`update`/`delete` return a
- * `Transaction`, `onInsert`/`onUpdate`/`onDelete` persist a direct write,
- * and `subscribeChanges` reports item-level changes. See `CONTRACTS-DX.md`.
+ * Optimistic, synchronous typed Collection over an XDB v0.2 Store.
+ *
+ * Keeps the TanStack DB-style synchronous `insert`/`update`/`delete` DX:
+ * mutations apply to `Store.cache` immediately (updating live queries and React
+ * UI synchronously), persist asynchronously via `Store.driver` (or custom
+ * `onInsert`/`onUpdate`/`onDelete`), and roll back cleanly if persistence fails.
+ * Also exposes first-class XDB v0.2 edge helpers (`link`, `unlink`, `neighbors`,
+ * `backlinks`, `walk`) and inline `expand` on `get`.
  */
-import { alreadyExists, notFound, unavailable, validation } from '../core/errors.js'
-import { decodeRecord, encodeRecord } from '../core/record.js'
-import type {
-  Def,
-  Field,
-  Mutation,
-  RecordObject,
-  SchemaMode,
-  SyncSource,
-  Unsubscribe,
-  WatchEvent,
-} from '../core/types.js'
-import { idOf, parseURI } from '../core/uri.js'
-import { valueEquals } from '../core/value.js'
+
 import type { QuerySource } from '../builder/query.js'
-import type { TupleStore } from '../store/store.js'
-import { diffItems } from './diff.js'
-import { defFromSchema, parseItem } from './schema.js'
-import { createTransaction, currentSink } from './transaction.js'
-import type { CollectionMutation, MutationHandler, MutationSink, Transaction } from './transaction.js'
+import { alreadyExists, notFound, unavailable } from '../core/errors.js'
+import { newRecord, type XDBRecord } from '../core/record.js'
+import type { EdgeDef, FieldDef, SchemaDef, SchemaMode } from '../core/schema.js'
+import type { Link, LinkListOptions, Page, Unsubscribe, WalkNode, WalkOptions } from '../core/types.js'
+import { newURI, parseURI } from '../core/uri.js'
+import { cloneValue, valueEquals, type XDBValue } from '../core/value.js'
+import { schemaCacheKey } from '../store/cache.js'
+import type { ChangeDescriptor } from '../store/footprint.js'
+import type { Store } from '../store/store.js'
+import { parseItem, schemaDefFromZod } from './schema.js'
 
-/** The lifecycle of a {@link Collection}. */
-export type CollectionStatus = 'idle' | 'loading' | 'ready' | 'error' | 'cleaned-up'
+export type CollectionStatus = 'idle' | 'loading' | 'ready' | 'error'
 
-/** Options for {@link createCollection}. */
-export interface CollectionOptions<T> {
-  /** A stable name. Defaults to the schema part of `uri`. */
-  id?: string
-  /** The collection's URI, for example `xdb://app/posts`. Defaults to `xdb://_local/<id>`. Its `ns/schema` becomes the collection's `path`. */
-  uri?: string
-  /** A Zod schema, or any Standard Schema. Validates input, applies defaults and transforms, and drives {@link defFromSchema}. Without one, the collection is `dynamic`. */
-  schema?: unknown
-  /** Extracts an item's id. Defaults to `(item) => item.id`. */
-  getKey?: (item: T) => string
-  /** Overrides the type mapping `defFromSchema` derives for the named attributes. */
-  types?: Record<string, Field>
-  /** Overrides the schema mode `defFromSchema` picks (`strict` with a schema, `dynamic` without one). */
-  mode?: SchemaMode
-  /** A sync source that mirrors this collection's writes to and from a remote store. */
-  sync?: SyncSource
-  /** Persists a direct `insert`. Applies to memory first; a rejection reverts it. */
-  onInsert?: MutationHandler<T>
-  /** Persists a direct `update`. Applies to memory first; a rejection reverts it. */
-  onUpdate?: MutationHandler<T>
-  /** Persists a direct `delete`. Applies to memory first; a rejection reverts it. */
-  onDelete?: MutationHandler<T>
-  /** Rows to seed the collection with once it binds, for any key not already present. */
-  initialData?: T[]
-  /** Extra methods exposed as `collection.utils`. */
-  utils?: Record<string, (...args: any[]) => any>
-}
-
-/** One item-level change event, as {@link Collection.subscribeChanges} reports it. */
 export interface ChangeMessage<T = unknown> {
   type: 'insert' | 'update' | 'delete'
   key: string
   value: T
-  /** The item before the change. Present only on an `update`. */
   previousValue?: T
 }
 
-/**
- * A typed view over one schema's records in a bound `TupleStore`. Also a
- * {@link QuerySource}, so a collection can be passed straight to the query
- * builder's `from` and `join`.
- */
-export interface Collection<T = RecordObject> extends QuerySource {
-  /** The stable name given to, or derived for, {@link createCollection}. */
+export interface Transaction<T = unknown> {
+  readonly isPersisted: { readonly promise: Promise<void> }
+  readonly mutations: ReadonlyArray<{ type: 'insert' | 'update' | 'delete'; key: string; value?: T }>
+}
+
+export type MutationHandler<T> = (params: {
+  collection: Collection<T>
+  mutations: ReadonlyArray<{ type: 'insert' | 'update' | 'delete'; key: string; value?: T }>
+}) => Promise<void> | void
+
+export interface CollectionOptions<T> {
+  id?: string
+  uri?: string
+  schema?: unknown
+  fields?: Record<string, FieldDef>
+  edges?: Record<string, EdgeDef>
+  mode?: SchemaMode
+  getKey?: (item: T) => string
+  onInsert?: MutationHandler<T>
+  onUpdate?: MutationHandler<T>
+  onDelete?: MutationHandler<T>
+  initialData?: T[]
+  utils?: Record<string, (...args: any[]) => any>
+}
+
+export interface Collection<T = Record<string, unknown>> extends QuerySource {
   readonly id: string
-  /** The collection's URI, as given to or derived by {@link createCollection}. */
   readonly uri: string
-  /** The `ns/schema` path this collection reads and writes. Also `QuerySource.path`. */
-  readonly path: string
-  /** The definition {@link defFromSchema} derived, or the caller supplied via `types`/`mode`. */
-  readonly def: Def
-  /** `idle` before `bind`, `loading` while hydrating, `ready` once loaded. */
+  readonly ns: string
+  readonly schema: string
+  readonly def: SchemaDef
   readonly status: CollectionStatus
-  /** The number of items currently in the collection. */
   readonly size: number
-  /** Every item, keyed by id. Built fresh on each read. */
   readonly state: ReadonlyMap<string, T>
-  /** Extra methods this collection was created with, under `opts.utils`. */
   readonly utils: Record<string, (...args: any[]) => any>
 
-  /** Binds the collection to a store and starts hydrating it. Every other method throws `UNAVAILABLE` before this is called. */
-  bind(store: TupleStore): void
-  /** The item at `key`, or `undefined` when it does not exist. */
-  get(key: string): T | undefined
-  /** True when an item exists at `key`. */
+  bind(store: Store): Promise<void>
+  get(key: string, opts?: { expand?: string[] }): T | undefined
   has(key: string): boolean
-  /** `[key, item]` pairs for every item in the collection, in no particular order. */
-  entries(): IterableIterator<[string, T]>
-  /** Every item in the collection, in no particular order. */
-  values(): IterableIterator<T>
-  /** The keys of every item in the collection. */
   keys(): IterableIterator<string>
-  /** Every item in the collection, in no particular order. */
+  values(): IterableIterator<T>
+  entries(): IterableIterator<[string, T]>
   toArray(): T[]
 
-  /** Validates and inserts one item or an array of items, each as a `create` mutation. Throws `ALREADY_EXISTS` for a key already present. */
   insert(item: T | T[]): Transaction<T>
-  /** Reads the item at `key` (or each key), clones it, runs `fn` on the clone, and writes only the attributes that changed. Throws `NOT_FOUND` for a missing key. */
   update(key: string | string[], fn: (draft: T) => void): Transaction<T>
-  /** Deletes the whole record at `key` or each key. Throws `NOT_FOUND` for a missing key. */
   delete(key: string | string[]): Transaction<T>
 
-  /**
-   * Item-level change events: fires once per commit that touches this
-   * collection, with every change from that commit. With
-   * `includeInitialState`, also fires once immediately with every current
-   * item reported as an `insert`.
-   */
-  subscribeChanges(cb: (changes: ChangeMessage<T>[]) => void, opts?: { includeInitialState?: boolean }): Unsubscribe
-  /** Calls `cb` with the current items, then again after any commit that touches this collection's schema. Returns a function that stops the subscription. */
-  subscribe(cb: (items: T[]) => void): Unsubscribe
+  // First-class XDB v0.2 edge helpers
+  link(srcKey: string, edge: string, dstURI: string, props?: Record<string, XDBValue>): Promise<void>
+  unlink(srcKey: string, edge: string, dstURI: string): Promise<void>
+  neighbors(srcKey: string, edge: string, opts?: LinkListOptions): Promise<Page<Link>>
+  backlinks(dstKey: string, qualifiedEdge: string, opts?: LinkListOptions): Promise<Page<Link>>
+  walk(srcKey: string, edge: string, opts?: WalkOptions): Promise<WalkNode[]>
 
-  /** True once the collection has finished its initial hydration. */
-  isReady(): boolean
-  /** Resolves once the collection has loaded. Resolves at once if it already has. */
-  preload(): Promise<void>
-  /** Calls `cb` the first time the collection becomes ready. Calls it at once if it already is. */
-  onFirstReady(cb: () => void): Unsubscribe
-  /** Marks the collection `cleaned-up`. Idempotent. */
-  cleanup(): Promise<void>
+  subscribeChanges(
+    cb: (changes: ChangeMessage<T>[]) => void,
+    opts?: { includeInitialState?: boolean },
+  ): Unsubscribe
 }
 
-/** Reads the numeric `_version` of a record, or `0` when it has none. */
-function versionOf(store: TupleStore, path: string): number {
-  const t = store.get(path, '_version')
-  if (!t) return 0
-  return typeof t.value === 'bigint' ? Number(t.value) : (t.value as number)
+function recordToItem<T>(rec: XDBRecord): T {
+  return {
+    ...cloneValue(rec.attrs),
+    id: rec.uri.id,
+    _uri: rec.uri.toString(),
+    _version: rec.version,
+    _updated: rec.updated,
+  } as unknown as T
 }
 
-/**
- * A shallow, top-level diff between two decoded items, for the `changes`
- * field of a {@link CollectionMutation}. Only top-level keys that differ are
- * included, each holding `after`'s value. `id` is never included.
- */
-function shallowChanges(before: RecordObject, after: RecordObject): RecordObject {
-  const out: RecordObject = {}
-  const keys = new Set([...Object.keys(before), ...Object.keys(after)])
-  for (const key of keys) {
-    if (key === 'id') continue
-    if (!valueEquals(before[key], after[key])) out[key] = after[key]
-  }
-  return out
-}
+export function createCollection<T extends Record<string, any> = Record<string, any>>(
+  opts: CollectionOptions<T>,
+): Collection<T> {
+  const rawURI = opts.uri ?? `xdb://_local/${opts.id ?? 'items'}`
+  const parsed = parseURI(rawURI)
+  const ns = parsed.ns
+  const schemaName = parsed.schema
+  const id = opts.id ?? schemaName
+  const schemaKey = schemaCacheKey(ns, schemaName)
+  const getKey = opts.getKey ?? ((item: T) => String((item as Record<string, unknown>).id ?? ''))
 
-/** One prepared write: the item-level mutation (without `collection`, filled in at dispatch) and its tuple writes. */
-interface Prepared<T> {
-  item: Omit<CollectionMutation<T>, 'collection'>
-  writes: Mutation[]
-}
+  const def = schemaDefFromZod({
+    name: schemaName,
+    ns,
+    mode: opts.mode,
+    schema: opts.schema,
+    edges: opts.edges,
+    fields: opts.fields,
+  })
 
-class CollectionImpl<T> implements Collection<T> {
-  readonly id: string
-  readonly uri: string
-  readonly path: string
-  readonly def: Def
-  readonly utils: Record<string, (...args: any[]) => any>
-  private readonly schema: unknown
-  private readonly getKeyFn: (item: T) => string
-  private readonly onInsert: MutationHandler<T> | undefined
-  private readonly onUpdate: MutationHandler<T> | undefined
-  private readonly onDelete: MutationHandler<T> | undefined
-  private readonly initialData: T[]
-  private store: TupleStore | null = null
+  let store: Store | null = null
+  let status: CollectionStatus = 'idle'
+  const changeListeners = new Set<(changes: ChangeMessage<T>[]) => void>()
 
-  private _status: CollectionStatus = 'idle'
-  private readonly readyPromise: Promise<void>
-  private resolveReady!: () => void
-  private firstReadyFired = false
-  private firstReadyCbs: Array<() => void> = []
-
-  constructor(opts: CollectionOptions<T>) {
-    if (!opts.uri && !opts.id) {
-      throw validation('createCollection requires an id or a uri', {})
-    }
-    this.uri = opts.uri ?? `xdb://_local/${opts.id}`
-    const u = parseURI(this.uri)
-    this.path = `${u.ns}/${u.schema ?? u.ns}`
-    this.id = opts.id ?? (u.schema ?? u.ns)
-    this.schema = opts.schema
-    this.getKeyFn = opts.getKey ?? ((item: unknown) => (item as { id: string }).id)
-    const derived = defFromSchema(this.uri, opts.schema, opts.types)
-    this.def = opts.mode ? { ...derived, mode: opts.mode } : derived
-    this.onInsert = opts.onInsert
-    this.onUpdate = opts.onUpdate
-    this.onDelete = opts.onDelete
-    this.initialData = opts.initialData ?? []
-    this.utils = opts.utils ?? {}
-    this.readyPromise = new Promise<void>((resolve) => {
-      this.resolveReady = resolve
-    })
+  function requireStore(): Store {
+    if (!store) throw unavailable(`collection "${id}" is not bound to a Store`)
+    return store
   }
 
-  get status(): CollectionStatus {
-    return this._status
+  function emitChanges(msgs: ChangeMessage<T>[]) {
+    if (msgs.length === 0) return
+    for (const cb of changeListeners) cb(msgs)
   }
 
-  bind(store: TupleStore): void {
-    this.store = store
-    // Registers the derived definition with the store so the CLI and other
-    // tools see real, typed fields. `putDef` writes it into `store.def`
-    // synchronously, before its first await, so enforcement sees it even
-    // though this call is not awaited.
-    void store.putDef(this.def)
-    this._status = 'loading'
-    store
-      .hydrate(this.path)
-      .then(() => this.seedInitialData(store))
-      .then(() => {
-        // A `cleanup` during hydration wins: a resolved load must not revive a
-        // collection the caller has already torn down.
-        if (this._status === 'cleaned-up') return
-        this._status = 'ready'
-        this.resolveReady()
-        if (!this.firstReadyFired) {
-          this.firstReadyFired = true
-          const cbs = this.firstReadyCbs
-          this.firstReadyCbs = []
-          for (const cb of cbs) cb()
+  const col: Collection<T> = {
+    id,
+    uri: parsed.toString(),
+    ns,
+    schema: schemaName,
+    def,
+    get status() {
+      return status
+    },
+    get size() {
+      return store?.cache.records.get(schemaKey)?.size ?? 0
+    },
+    get state() {
+      const m = new Map<string, T>()
+      const table = store?.cache.records.get(schemaKey)
+      if (table) {
+        for (const [k, rec] of table) m.set(k, recordToItem<T>(rec))
+      }
+      return m
+    },
+    utils: opts.utils ?? {},
+
+    async bind(s: Store) {
+      store = s
+      status = 'loading'
+      try {
+        const existing = await s.driver.getSchema(ns, schemaName)
+        if (!existing) {
+          await s.define(def, ns)
+        } else {
+          s.cache.setSchema(ns, existing)
         }
-      })
-      .catch(() => {
-        if (this._status === 'cleaned-up') return
-        this._status = 'error'
-      })
-  }
-
-  /** Inserts every `initialData` row whose key is not already present. Applied directly to the store: `initialData` is trusted, already-shaped input. */
-  private async seedInitialData(store: TupleStore): Promise<void> {
-    for (const raw of this.initialData) {
-      const parsed = parseItem<T>(this.schema, raw)
-      const key = this.getKeyFn(parsed)
-      const path = this.recordPath(key)
-      if (store.index.has(path)) continue
-      const tuples = encodeRecord(path, parsed as RecordObject)
-      await store.apply([{ path, op: 'create', tuples }])
-    }
-  }
-
-  private requireStore(): TupleStore {
-    if (!this.store) throw unavailable(`collection ${this.uri} is not bound to a store`, { uri: this.uri })
-    return this.store
-  }
-
-  private recordPath(key: string): string {
-    return `${this.path}/${key}`
-  }
-
-  get(key: string): T | undefined {
-    const store = this.requireStore()
-    const rec = store.record(this.recordPath(key))
-    return rec as T | undefined
-  }
-
-  has(key: string): boolean {
-    const store = this.requireStore()
-    return store.index.has(this.recordPath(key))
-  }
-
-  toArray(): T[] {
-    return [...this.values()]
-  }
-
-  *entries(): IterableIterator<[string, T]> {
-    const store = this.requireStore()
-    for (const path of store.index.paths(this.path)) {
-      const attrs = store.index.attrs(path)
-      if (attrs) yield [idOf(path), decodeRecord(attrs.values()) as T]
-    }
-  }
-
-  *values(): IterableIterator<T> {
-    for (const [, value] of this.entries()) yield value
-  }
-
-  *keys(): IterableIterator<string> {
-    const store = this.requireStore()
-    for (const path of store.index.paths(this.path)) yield idOf(path)
-  }
-
-  get state(): ReadonlyMap<string, T> {
-    return new Map(this.entries())
-  }
-
-  get size(): number {
-    const store = this.requireStore()
-    let n = 0
-    for (const _ of store.index.paths(this.path)) n++
-    return n
-  }
-
-  private handlerFor(type: CollectionMutation['type']): MutationHandler<T> | undefined {
-    if (type === 'insert') return this.onInsert
-    if (type === 'update') return this.onUpdate
-    return this.onDelete
-  }
-
-  insert(item: T | T[]): Transaction<T> {
-    const store = this.requireStore()
-    const items = Array.isArray(item) ? item : [item]
-    const prepared: Prepared<T>[] = []
-    for (const raw of items) {
-      const parsed = parseItem<T>(this.schema, raw)
-      const key = this.getKeyFn(parsed)
-      const path = this.recordPath(key)
-      if (store.index.has(path)) throw alreadyExists(`a record already exists at ${path}`, { uri: path })
-      const tuples = encodeRecord(path, parsed as RecordObject)
-      prepared.push({
-        item: { type: 'insert', key, modified: parsed },
-        writes: [{ path, op: 'create', tuples }],
-      })
-    }
-    return this.dispatch(store, prepared, 'insert')
-  }
-
-  update(key: string | string[], fn: (draft: T) => void): Transaction<T> {
-    const store = this.requireStore()
-    const keys = Array.isArray(key) ? key : [key]
-    const prepared: Prepared<T>[] = []
-    for (const oneKey of keys) {
-      const path = this.recordPath(oneKey)
-      const before = store.record(path)
-      if (!before) throw notFound(`no record at ${path}`, { uri: path })
-
-      const version = versionOf(store, path)
-      const draft = structuredClone(before) as RecordObject
-      fn(draft as T)
-
-      const { tuples, attrs } = diffItems(before, draft, path)
-      const writes: Mutation[] = []
-      let versionUsed = false
-      if (tuples.length > 0) {
-        writes.push({ path, op: 'patch', tuples, version })
-        versionUsed = true
+        await s.hydrate(parsed.toString())
+        if (opts.initialData && opts.initialData.length > 0) {
+          const toSeed = opts.initialData.filter((item) => !col.has(getKey(item)))
+          if (toSeed.length > 0) {
+            await col.insert(toSeed).isPersisted.promise
+          }
+        }
+        status = 'ready'
+      } catch (err) {
+        status = 'error'
+        throw err
       }
-      if (attrs.length > 0) {
-        writes.push({ path, op: 'delete', attrs, version: versionUsed ? undefined : version })
+    },
+
+    get(key, getOpts) {
+      const s = requireStore()
+      const rec = s.cache.getRecord(ns, schemaName, key)
+      if (!rec) return undefined
+      if (getOpts?.expand && getOpts.expand.length > 0) {
+        return s.cache.expandRecordSync(rec, getOpts.expand) as T
+      }
+      return recordToItem<T>(rec)
+    },
+
+    has(key) {
+      return requireStore().cache.getRecord(ns, schemaName, key) !== undefined
+    },
+
+    *keys() {
+      const table = requireStore().cache.records.get(schemaKey)
+      if (table) yield* table.keys()
+    },
+
+    *values() {
+      const table = requireStore().cache.records.get(schemaKey)
+      if (table) {
+        for (const rec of table.values()) yield recordToItem<T>(rec)
+      }
+    },
+
+    *entries() {
+      const table = requireStore().cache.records.get(schemaKey)
+      if (table) {
+        for (const [k, rec] of table) yield [k, recordToItem<T>(rec)]
+      }
+    },
+
+    toArray() {
+      return [...col.values()]
+    },
+
+    insert(input) {
+      const s = requireStore()
+      const items = Array.isArray(input) ? input : [input]
+      const parsedItems = items.map((raw) => parseItem<T>(opts.schema, raw))
+      const records: XDBRecord[] = []
+      const mutations: Array<{ type: 'insert'; key: string; value: T }> = []
+      const descriptors: ChangeDescriptor[] = []
+      const msgs: ChangeMessage<T>[] = []
+
+      for (const item of parsedItems) {
+        const key = getKey(item)
+        if (!key) throw unavailable(`insert item is missing a key in collection "${id}"`)
+        if (s.cache.getRecord(ns, schemaName, key)) {
+          throw alreadyExists(`record "${key}" already exists in "${schemaName}"`, {
+            uri: newURI(ns, schemaName, key).toString(),
+          })
+        }
+        const uri = newURI(ns, schemaName, key)
+        const rec = newRecord(uri, item, { version: 1, updated: new Date() })
+        records.push(rec)
+        mutations.push({ type: 'insert', key, value: item })
+        descriptors.push({ schemaKey, recordURI: uri.toString(), kind: 'insert' })
+        msgs.push({ type: 'insert', key, value: recordToItem<T>(rec) })
       }
 
-      prepared.push({
-        item: {
-          type: 'update',
-          key: oneKey,
-          original: before as T,
-          modified: draft as T,
-          changes: shallowChanges(before, draft) as Partial<T>,
-        },
-        writes,
+      // 1. Optimistically apply to memory cache immediately.
+      for (const rec of records) s.cache.setRecord(rec)
+      s.notify(descriptors)
+      emitChanges(msgs)
+
+      // 2. Persist asynchronously; roll back on error.
+      const promise = (async () => {
+        try {
+          if (opts.onInsert) {
+            await opts.onInsert({ collection: col, mutations })
+          }
+          const stored = records.length === 1
+            ? [await s.driver.putRecord(records[0]!)]
+            : s.driver.putRecords
+              ? await s.driver.putRecords(records)
+              : await Promise.all(records.map((r) => s.driver.putRecord(r)))
+          for (const rec of stored) s.cache.setRecord(rec)
+        } catch (err) {
+          const rollbackDesc: ChangeDescriptor[] = []
+          const rollbackMsgs: ChangeMessage<T>[] = []
+          for (const rec of records) {
+            s.cache.deleteRecord(rec.uri)
+            rollbackDesc.push({ schemaKey, recordURI: rec.uri.toString(), kind: 'delete' })
+            rollbackMsgs.push({ type: 'delete', key: rec.uri.id, value: recordToItem<T>(rec) })
+          }
+          s.notify(rollbackDesc)
+          emitChanges(rollbackMsgs)
+          throw err
+        }
+      })()
+
+      // Prevent unhandled rejection when caller does not await isPersisted.promise.
+      promise.catch(() => {})
+      return { isPersisted: { promise }, mutations }
+    },
+
+    update(keyInput, fn) {
+      const s = requireStore()
+      const keys = Array.isArray(keyInput) ? keyInput : [keyInput]
+      const rollbacks: Array<{ uri: ReturnType<typeof newURI>; prev: XDBRecord }> = []
+      const patches: Array<{ uri: ReturnType<typeof newURI>; patchAttrs: Record<string, unknown>; nextRec: XDBRecord }> = []
+      const mutations: Array<{ type: 'update'; key: string; value: T }> = []
+      const descriptors: ChangeDescriptor[] = []
+      const msgs: ChangeMessage<T>[] = []
+
+      for (const key of keys) {
+        const prev = s.cache.getRecord(ns, schemaName, key)
+        if (!prev) {
+          throw notFound(`record "${key}" not found in "${schemaName}"`, {
+            uri: newURI(ns, schemaName, key).toString(),
+          })
+        }
+        const prevItem = recordToItem<T>(prev)
+        const draft = cloneValue(prevItem)
+        fn(draft)
+        const validated = parseItem<T>(opts.schema, draft)
+
+        const changedFields = new Set<string>()
+        const patchAttrs: Record<string, unknown> = {}
+        const allKeys = new Set([...Object.keys(prev.attrs), ...Object.keys(validated)])
+        for (const k of allKeys) {
+          if (k === 'id' || k === '_uri' || k === '_version' || k === '_updated') continue
+          const oldVal = prev.attrs[k]
+          const newVal = (validated as Record<string, unknown>)[k]
+          if (!valueEquals(oldVal, newVal)) {
+            changedFields.add(k)
+            patchAttrs[k] = newVal === undefined ? null : newVal
+          }
+        }
+
+        const nextAttrs = { ...prev.attrs }
+        for (const [k, v] of Object.entries(patchAttrs)) {
+          if (v === null) delete nextAttrs[k]
+          else nextAttrs[k] = v as XDBValue
+        }
+        const nextRec = newRecord(prev.uri, nextAttrs, {
+          version: prev.version + 1,
+          updated: new Date(),
+        })
+        rollbacks.push({ uri: prev.uri, prev })
+        patches.push({ uri: prev.uri, patchAttrs, nextRec })
+        mutations.push({ type: 'update', key, value: validated })
+        descriptors.push({
+          schemaKey,
+          recordURI: prev.uri.toString(),
+          kind: 'update',
+          changedFields,
+        })
+        msgs.push({ type: 'update', key, value: recordToItem<T>(nextRec), previousValue: prevItem })
+      }
+
+      // 1. Apply optimistically.
+      for (const p of patches) s.cache.setRecord(p.nextRec)
+      s.notify(descriptors)
+      emitChanges(msgs)
+
+      // 2. Persist asynchronously; roll back on error.
+      const promise = (async () => {
+        try {
+          if (opts.onUpdate) {
+            await opts.onUpdate({ collection: col, mutations })
+          }
+          for (const p of patches) {
+            if (Object.keys(p.patchAttrs).length === 0) continue
+            const stored = await s.driver.patchRecord(newRecord(p.uri, p.patchAttrs))
+            s.cache.setRecord(stored)
+          }
+        } catch (err) {
+          const rbDesc: ChangeDescriptor[] = []
+          for (const rb of rollbacks) {
+            s.cache.setRecord(rb.prev)
+            rbDesc.push({ schemaKey, recordURI: rb.uri.toString(), kind: 'update' })
+          }
+          s.notify(rbDesc)
+          throw err
+        }
+      })()
+
+      promise.catch(() => {})
+      return { isPersisted: { promise }, mutations }
+    },
+
+    delete(keyInput) {
+      const s = requireStore()
+      const keys = Array.isArray(keyInput) ? keyInput : [keyInput]
+      const rollbacks: XDBRecord[] = []
+      const uris = keys.map((key) => {
+        const prev = s.cache.getRecord(ns, schemaName, key)
+        if (!prev) {
+          throw notFound(`record "${key}" not found in "${schemaName}"`, {
+            uri: newURI(ns, schemaName, key).toString(),
+          })
+        }
+        rollbacks.push(prev)
+        return prev.uri
       })
-    }
-    return this.dispatch(store, prepared, 'update')
-  }
 
-  delete(key: string | string[]): Transaction<T> {
-    const store = this.requireStore()
-    const keys = Array.isArray(key) ? key : [key]
-    const prepared: Prepared<T>[] = []
-    for (const oneKey of keys) {
-      const path = this.recordPath(oneKey)
-      if (!store.index.has(path)) throw notFound(`no record at ${path}`, { uri: path })
-      const before = store.record(path) as T
-      prepared.push({
-        item: { type: 'delete', key: oneKey, original: before },
-        writes: [{ path, op: 'delete', version: versionOf(store, path) }],
-      })
-    }
-    return this.dispatch(store, prepared, 'delete')
-  }
-
-  /**
-   * Routes `prepared` into the active transaction, when a `mutate` call on
-   * this collection's store is in progress, or otherwise builds an implicit
-   * transaction, applies it to memory at once, and commits it. `commit`
-   * runs `this.on<Type>` when the caller gave one; without one, the store
-   * write already reached the driver, matching the pre-transaction behavior.
-   */
-  private dispatch(store: TupleStore, prepared: Prepared<T>[], type: CollectionMutation['type']): Transaction<T> {
-    const handler = this.handlerFor(type)
-    const existing = currentSink(store)
-    const sink: MutationSink =
-      existing ?? (createTransaction<T>({ store }) as unknown as Transaction<T> & MutationSink)
-    for (const p of prepared) sink.push(this, p.item, p.writes, store, handler)
-    if (!existing) {
-      // `commit` writes the index before its first internal `await`, so the
-      // mutation is visible to `get` and to live queries as soon as this
-      // call returns, even though we do not await the commit here.
-      ;(sink.transaction as Transaction<T>).commit().catch(() => undefined)
-    }
-    return sink.transaction as Transaction<T>
-  }
-
-  subscribeChanges(cb: (changes: ChangeMessage<T>[]) => void, opts?: { includeInitialState?: boolean }): Unsubscribe {
-    const store = this.requireStore()
-    const cache = new Map<string, T>(this.entries())
-
-    if (opts?.includeInitialState && cache.size > 0) {
-      const initial: ChangeMessage<T>[] = [...cache.entries()].map(([key, value]) => ({
-        type: 'insert' as const,
-        key,
-        value,
+      const mutations = keys.map((key) => ({ type: 'delete' as const, key }))
+      const descriptors: ChangeDescriptor[] = uris.map((u) => ({
+        schemaKey,
+        recordURI: u.toString(),
+        kind: 'delete',
       }))
-      cb(initial)
-    }
+      const msgs: ChangeMessage<T>[] = rollbacks.map((r) => ({
+        type: 'delete',
+        key: r.uri.id,
+        value: recordToItem<T>(r),
+      }))
 
-    let pending: ChangeMessage<T>[] | null = null
-    const flush = (): void => {
-      if (!pending) return
-      const batch = pending
-      pending = null
-      cb(batch)
-    }
+      // 1. Apply optimistically.
+      for (const u of uris) s.cache.deleteRecord(u)
+      s.notify(descriptors)
+      emitChanges(msgs)
 
-    return store.watch(this.path, (e: WatchEvent) => {
-      const path = e.uri.startsWith('xdb://') ? e.uri.slice('xdb://'.length) : e.uri
-      const key = idOf(path)
-      let msg: ChangeMessage<T>
-      if (e.type === 'delete') {
-        const previous = cache.get(key)
-        cache.delete(key)
-        msg = { type: 'delete', key, value: previous as T }
-      } else {
-        const value = store.record(path) as T
-        const existed = cache.has(key)
-        const previous = cache.get(key)
-        cache.set(key, value)
-        msg = existed ? { type: 'update', key, value, previousValue: previous } : { type: 'insert', key, value }
+      // 2. Persist asynchronously; roll back on error.
+      const promise = (async () => {
+        try {
+          if (opts.onDelete) {
+            await opts.onDelete({ collection: col, mutations })
+          }
+          if (uris.length === 1) {
+            await s.driver.deleteRecord(uris[0]!)
+          } else if (s.driver.deleteRecords) {
+            await s.driver.deleteRecords(uris)
+          } else {
+            for (const u of uris) await s.driver.deleteRecord(u)
+          }
+        } catch (err) {
+          const rbDesc: ChangeDescriptor[] = []
+          for (const prev of rollbacks) {
+            s.cache.setRecord(prev)
+            rbDesc.push({ schemaKey, recordURI: prev.uri.toString(), kind: 'insert' })
+          }
+          s.notify(rbDesc)
+          throw err
+        }
+      })()
+
+      promise.catch(() => {})
+      return { isPersisted: { promise }, mutations }
+    },
+
+    link(srcKey, edge, dstURI, props) {
+      return requireStore().link(newURI(ns, schemaName, srcKey).toString(), edge, dstURI, props)
+    },
+
+    unlink(srcKey, edge, dstURI) {
+      return requireStore().unlink(newURI(ns, schemaName, srcKey).toString(), edge, dstURI)
+    },
+
+    neighbors(srcKey, edge, linkOpts) {
+      return requireStore().neighbors(newURI(ns, schemaName, srcKey).toString(), edge, linkOpts)
+    },
+
+    backlinks(dstKey, qualifiedEdge, linkOpts) {
+      return requireStore().backlinks(newURI(ns, schemaName, dstKey).toString(), qualifiedEdge, linkOpts)
+    },
+
+    walk(srcKey, edge, walkOpts) {
+      return requireStore().walk(newURI(ns, schemaName, srcKey).toString(), edge, walkOpts)
+    },
+
+    subscribeChanges(cb, subOpts) {
+      changeListeners.add(cb)
+      if (subOpts?.includeInitialState && store) {
+        const initial: ChangeMessage<T>[] = col.toArray().map((val) => ({
+          type: 'insert',
+          key: getKey(val),
+          value: val,
+        }))
+        if (initial.length > 0) cb(initial)
       }
-      if (!pending) {
-        pending = []
-        queueMicrotask(flush)
+      return () => {
+        changeListeners.delete(cb)
       }
-      pending.push(msg)
-    })
+    },
   }
 
-  subscribe(cb: (items: T[]) => void): Unsubscribe {
-    const store = this.requireStore()
-    const live = store.live<T>((index, fp) => {
-      fp.add(this.path, null)
-      const items: T[] = []
-      for (const path of index.paths(this.path)) {
-        const attrs = index.attrs(path)
-        if (attrs) items.push(decodeRecord(attrs.values()) as T)
-      }
-      return items
-    })
-    return live.subscribe(cb)
-  }
-
-  isReady(): boolean {
-    return this._status === 'ready'
-  }
-
-  preload(): Promise<void> {
-    return this.readyPromise
-  }
-
-  onFirstReady(cb: () => void): Unsubscribe {
-    if (this.firstReadyFired) {
-      cb()
-      return () => undefined
-    }
-    this.firstReadyCbs.push(cb)
-    return () => {
-      this.firstReadyCbs = this.firstReadyCbs.filter((c) => c !== cb)
-    }
-  }
-
-  async cleanup(): Promise<void> {
-    this._status = 'cleaned-up'
-  }
-}
-
-/**
- * Creates a {@link Collection}. Call {@link Collection.bind} with a
- * `TupleStore` before using it; every other method throws `UNAVAILABLE`
- * until then.
- */
-export function createCollection<T = RecordObject>(opts: CollectionOptions<T>): Collection<T> {
-  return new CollectionImpl<T>(opts)
+  return col
 }

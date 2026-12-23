@@ -1,7 +1,7 @@
 {
   "name": "@xdb-dev/xdb",
-  "version": "0.0.0",
-  "description": "Think in tuples. The browser edition of XDB.",
+  "version": "0.2.0",
+  "description": "One schema, one grammar. The TypeScript & browser edition of XDB.",
   "license": "Apache-2.0",
   "type": "module",
   "packageManager": "pnpm@10.19.0",
@@ -12,17 +12,15 @@
     ".": "./dist/index.js",
     "./idb": "./dist/drivers/idb.js",
     "./memory": "./dist/drivers/memory.js",
-    "./sync": "./dist/sync/daemon.js",
+    "./sync": "./dist/sync/index.js",
     "./react": "./dist/react/index.js",
-    "./storetest": "./dist/storetest/suite.js"
+    "./drivertest": "./dist/drivertest/suite.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.demo.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "dx": "node scripts/build-dx.mjs",
-    "dx:check": "node scripts/build-dx.mjs && node scripts/check-dx.mjs",
-    "check": "pnpm typecheck && pnpm test && pnpm dx:check"
+    "check": "pnpm typecheck && pnpm test && pnpm build"
   },
   "peerDependencies": {
     "zod": ">=3"
