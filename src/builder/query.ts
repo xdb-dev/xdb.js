@@ -1,6 +1,6 @@
 /**
  * Fluent live-query builder executing directly over RecordCache with
- * field-level Footprint tracking (no datalog tuple engine).
+ * field-level Footprint tracking.
  */
 
 import { parseURI } from '../core/uri.js'
