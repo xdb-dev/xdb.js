@@ -1,38 +1,11 @@
----
-title: Overview
-description: The tuple model, the entry points, and a first collection in the browser.
-read_when:
-  - You open the xdb.js docs for the first time
-  - You decide which entry point to import
----
+# xdb.js Documentation
 
-# Overview
+User-facing guides, API reference, and interactive live examples are published at [xdb.dev/docs/js/](https://xdb.dev/docs/js/) (maintained in `xdb/site/src/content/docs/js/`):
 
-After this page, you know the data model, the entry points, and the page to read next.
+- **Guide** (`/docs/js/`): Install, `memory` and `idb` drivers, optimistic Zod collections, single/many/`*` graph edges, fluent live queries, React 19 hooks, `ModeKV` Datalog queries, and `xdb serve` / LittleWork daemon sync.
+- **Live Playground** (`/docs/js/examples/`): Interactive browser playground running live `@xdb-dev/xdb`, `@xdb-dev/xdb/idb`, and `@xdb-dev/xdb/datalog` queries over an editable IMDb movie catalog and cast/influence graph.
+- **API Reference** (`/docs/js/reference/`): Package exports, `createDB`, `createCollection`, `QueryBuilder`, `datalog` / `liveDatalog`, React hooks, `SyncAdapter`, and `xdb serve` HTTP/SSE endpoints.
 
-## Store data as tuples
+Local architecture files in this repository:
 
-```
-xdb://app/posts/p-1#title = "Hello"
-```
-
-## Import an entry point
-
-| Entry point | Contents |
-| --- | --- |
-| `@xdb-dev/xdb` | |
-| `@xdb-dev/xdb/idb` | |
-| `@xdb-dev/xdb/memory` | |
-| `@xdb-dev/xdb/react` | |
-| `@xdb-dev/xdb/sync` | |
-| `@xdb-dev/xdb/storetest` | |
-
-## Write your first item
-
-```ts
-// Example: one collection on the memory driver, one insert, one read.
-```
-
-## Find a page
-
-<!-- Links to the how-to guides and the concepts index. -->
+- [xdb-js-design.html](xdb-js-design.html): Interactive end-state architecture specification.

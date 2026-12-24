@@ -3,9 +3,53 @@ import { act, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { createCollection, createDB, gt, memory } from '../index.js'
-import { useLiveQuery, useRecord, XDBProvider } from './index.js'
+import { useDatalogQuery, useLiveQuery, useRecord, XDBProvider } from './index.js'
 
-describe('React bindings (useLiveQuery, useRecord)', () => {
+describe('React bindings (useLiveQuery, useRecord, useDatalogQuery)', () => {
+  it('streams reactive ModeKV Datalog results via useDatalogQuery', async () => {
+    const notes = createCollection({ uri: 'xdb://app/notes' })
+    const db = await createDB({ driver: memory(), collections: { notes } })
+    notes.insert({ id: 'n-1', title: 'Idea 1', tag: 'urgent', clicks: 0 })
+
+    let renders = 0
+    function UrgentNotes() {
+      renders += 1
+      const { data } = useDatalogQuery(() => ({
+        find: ['?title'] as const,
+        where: [
+          ['xdb://app/notes/?id', 'tag', 'urgent'],
+          ['xdb://app/notes/?id', 'title', '?title'],
+        ],
+        select: (b) => String(b['?title']),
+      }))
+      return <div data-testid="urgent">{data.join(',')}</div>
+    }
+
+    render(
+      <XDBProvider store={db.store}>
+        <UrgentNotes />
+      </XDBProvider>,
+    )
+
+    expect(screen.getByTestId('urgent').textContent).toBe('Idea 1')
+    const before = renders
+
+    // Unrelated KV attribute update does not re-render component
+    act(() => {
+      notes.update('n-1', (d) => {
+        d.clicks = 42
+      })
+    })
+    expect(renders).toBe(before)
+
+    // Matching KV insert updates component synchronously
+    act(() => {
+      notes.insert({ id: 'n-2', title: 'Idea 2', tag: 'urgent' })
+    })
+    expect(screen.getByTestId('urgent').textContent).toBe('Idea 1,Idea 2')
+
+    await db.close()
+  })
   it('re-renders live query on optimistic insert/update and ignores unrelated field updates', async () => {
     const Post = z.object({
       id: z.string(),

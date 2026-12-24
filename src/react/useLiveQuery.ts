@@ -22,6 +22,10 @@ export function XDBProvider({ store, children }: XDBProviderProps) {
   return createElement(XDBContext.Provider, { value: store }, children)
 }
 
+export function useOptionalStore(): Store | null {
+  return useContext(XDBContext)
+}
+
 export function useStore(): Store {
   const s = useContext(XDBContext)
   if (!s) throw unavailable('useStore must be called inside <XDBProvider store={db.store}>')

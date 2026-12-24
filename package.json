@@ -4,12 +4,14 @@
   "description": "One schema, one grammar. The TypeScript & browser edition of XDB.",
   "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "packageManager": "pnpm@10.19.0",
   "files": [
     "dist"
   ],
   "exports": {
     ".": "./dist/index.js",
+    "./datalog": "./dist/datalog/index.js",
     "./idb": "./dist/drivers/idb.js",
     "./memory": "./dist/drivers/memory.js",
     "./sync": "./dist/sync/index.js",
